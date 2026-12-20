@@ -1,0 +1,162 @@
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { userEvent } from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ApiError } from "@tripup/contracts";
+import { App } from "../src/App.tsx";
+import type { CoreState, DesktopBridge } from "../src/bridge.ts";
+import { Root } from "../src/Root.tsx";
+import { fakeClient, followup, followupSummary, globalTripup, preview, proposal, readOnlyTripup, summary } from "./fake-client.ts";
+
+beforeEach(() => localStorage.clear());
+afterEach(cleanup);
+
+const renderApp = (client = fakeClient()) => {
+  render(<App client={client} />);
+  return client;
+};
+const openSection = async (name: string) => userEvent.click(await screen.findByRole("button", { name: new RegExp(`^${name}`) }));
+
+describe("core connection", () => {
+  it("shows that the core is starting, then its failure with a restart", async () => {
+    let push: (state: CoreState) => void = () => {};
+    const bridge: DesktopBridge = {
+      coreState: async () => ({ state: "starting" }),
+      onCoreState: (listener) => {
+        push = listener;
+        return () => {};
+      },
+      restartCore: vi.fn(async () => {}),
+    };
+    render(<Root bridge={bridge} />);
+    expect(await screen.findByText("Starting Tripup…")).toBeTruthy();
+    push({ state: "failed", message: "another Tripup core is running (pid 42)" });
+    expect(await screen.findByText(/another Tripup core is running/)).toBeTruthy();
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(bridge.restartCore).toHaveBeenCalled();
+  });
+
+  it("explains how to connect when a browser has no connection", () => {
+    render(<Root bridge={undefined} hash="" />);
+    expect(screen.getByRole("alert").textContent).toMatch(/#core=/);
+  });
+});
+
+describe("trip-ups", () => {
+  it("lists trip-ups and shows the detail with the per-project breakdown and evidence", async () => {
+    renderApp();
+    expect(await screen.findByRole("option", { name: /past the end of linear-autopilot/ })).toBeTruthy();
+    expect(await screen.findByText("Where it happens")).toBeTruthy();
+    expect(screen.getByText("appear-automations")).toBeTruthy();
+    expect(screen.getByText("$ sed -n '139,154p' SKILL.md")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Scope" }).textContent).toContain("All projects · global skills");
+  });
+
+  it("says so when a scope has no trip-ups", async () => {
+    renderApp(fakeClient({ tripups: vi.fn(async () => []) }));
+    expect(await screen.findByText(/No trip-ups in All projects · global skills/)).toBeTruthy();
+  });
+
+  it("shows a loading state, then an error with a retry", async () => {
+    let fail = true;
+    const tripups = vi.fn(async () => {
+      if (fail) throw new ApiError("core_unavailable", "cannot reach the Tripup core: connection refused", 0);
+      return [summary(globalTripup)];
+    });
+    renderApp(fakeClient({ tripups }));
+    expect(screen.getByText("Loading trip-ups…")).toBeTruthy();
+    expect((await screen.findByRole("alert")).textContent).toMatch(/cannot reach the Tripup core/);
+    fail = false;
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("option", { name: /past the end/ })).toBeTruthy();
+  });
+
+  it("shows the exact prompt before the first send and acknowledges what was shown", async () => {
+    const client = renderApp();
+    await userEvent.click(await screen.findByRole("button", { name: "Generate fix" }));
+    const prompt = await screen.findByLabelText("Prompt");
+    expect(prompt.textContent).toContain("You are fixing a trip-up");
+    expect(client.generateFix).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("button", { name: "Send to Claude Code and generate" }));
+    await waitFor(() => expect(client.generateFix).toHaveBeenCalledWith("g1", undefined, undefined));
+    expect(client.acknowledge).toHaveBeenCalledWith("fix", "global", { provider: "claude", shape: "fix-v3" });
+  });
+
+  it("generates without asking again once the scope is acknowledged", async () => {
+    const client = renderApp(fakeClient({ fixPrompt: vi.fn(async () => ({ ...preview, acknowledged: true })) }));
+    await userEvent.click(await screen.findByRole("button", { name: "Generate fix" }));
+    await waitFor(() => expect(client.generateFix).toHaveBeenCalled());
+    expect(screen.queryByLabelText("Prompt")).toBeNull();
+    expect(client.acknowledge).not.toHaveBeenCalled();
+  });
+
+  it("shows a ready fix's diff and applies it", async () => {
+    const client = renderApp(fakeClient({ fixes: vi.fn(async () => [proposal()]) }));
+    expect(await screen.findByText("Suggested fix: skill edit")).toBeTruthy();
+    expect(screen.getByText("+This file is 126 lines.")).toBeTruthy();
+    await userEvent.click(screen.getByRole("button", { name: "Apply and watch" }));
+    await waitFor(() => expect(client.applyFix).toHaveBeenCalledWith(7));
+  });
+
+  it("shows text-only fixes (hooks, lint rules) without apply", async () => {
+    renderApp(fakeClient({ fixes: vi.fn(async () => [proposal({ kind: "hook", applicable: false })]) }));
+    expect(await screen.findByText(/Hooks are shown as text only/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Apply and watch" })).toBeNull();
+  });
+
+  it("shows read-only trip-ups without generate or apply", async () => {
+    renderApp(fakeClient({ tripups: vi.fn(async () => [summary(readOnlyTripup)]) }));
+    expect(await screen.findByText(/which Tripup never edits/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Generate fix" })).toBeNull();
+    expect(screen.getByText("notion-search")).toBeTruthy();
+  });
+
+  it("switches scope from the toolbar menu", async () => {
+    const client = renderApp();
+    await userEvent.click(await screen.findByRole("button", { name: "Scope" }));
+    await userEvent.click(within(screen.getByRole("menu")).getByRole("menuitemradio", { name: /Backbone/ }));
+    await waitFor(() => expect(client.tripups).toHaveBeenCalledWith("project:1"));
+    expect(screen.getByRole("button", { name: "Scope" }).textContent).toContain("Backbone");
+  });
+});
+
+describe("follow-up", () => {
+  it("shows a failing fix's squares, ladder, and the stronger fix", async () => {
+    const detail = followup();
+    const client = fakeClient({ followups: vi.fn(async () => [followupSummary(detail)]), followup: vi.fn(async () => detail) });
+    renderApp(client);
+    await openSection("Follow-up");
+    expect(await screen.findByText(/Not working\. Agents still tripped in 6 of 10 sessions/)).toBeTruthy();
+    expect(screen.getByLabelText("Before fix: 1 of 2 tripped")).toBeTruthy();
+    expect(document.querySelector('[aria-current="step"]')?.textContent).toBe("Doc edit");
+    await userEvent.click(screen.getByRole("button", { name: "Try a skill edit instead" }));
+    expect(await screen.findByText(/The previous fix did not work/)).toBeTruthy();
+  });
+
+  it("says to commit and merge when no session has the fix yet", async () => {
+    const detail = followup({ verdict: "not_merged", nextRung: null });
+    renderApp(fakeClient({ followups: vi.fn(async () => [followupSummary(detail)]), followup: vi.fn(async () => detail) }));
+    await openSection("Follow-up");
+    expect(await screen.findByText(/No session has the fix yet: commit and merge it/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /instead/ })).toBeNull();
+  });
+
+  it("says so when nothing was applied yet", async () => {
+    renderApp();
+    await openSection("Follow-up");
+    expect(await screen.findByText(/Nothing to follow up/)).toBeTruthy();
+  });
+});
+
+describe("settings", () => {
+  it("shows provider status and saves a provider change", async () => {
+    const client = renderApp();
+    await openSection("Settings");
+    const fix = await screen.findByRole("radiogroup", { name: "Write fixes: provider" });
+    expect(within(fix).getByRole("radio", { name: /Claude Code/ }).getAttribute("aria-checked")).toBe("true");
+    expect(within(fix).getByRole("radio", { name: /Codex/ }).textContent).toContain("Not signed in");
+    expect(within(fix).getByRole("radio", { name: /Ollama/ }).textContent).toContain("Not running");
+    const detect = screen.getByRole("radiogroup", { name: "Find corrections in your messages: provider" });
+    await userEvent.click(within(detect).getByRole("radio", { name: /Claude Code/ }));
+    await waitFor(() => expect(client.updateSettings).toHaveBeenCalledWith({ detect: { provider: "claude", model: null } }));
+  });
+});
