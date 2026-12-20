@@ -1,0 +1,221 @@
+import type { Agent, DetectorName, EvidenceItem, ProjectCount, Scope, ScopeSummary, Tripup, TripupDetail, TripupDocument } from "@tripup/contracts";
+import type { Db } from "../db/open.ts";
+import { readTextOrNull } from "../fs.ts";
+import { ruleTokens } from "../detect/corrections.ts";
+
+/**
+ * Trip-ups, computed from findings by query (docs/ARCHITECTURE.md, Detectors): counts, first and
+ * last seen, agents, and the per-project breakdown are never stored.
+ */
+
+export const MAX_EVIDENCE = 10;
+
+const EXPLANATIONS: Record<DetectorName, string> = {
+  read_past_end:
+    "The agent asked for lines past the end of this document and got nothing back (the tool result says so). It is following a line number or range that no longer exists, usually from a reference elsewhere or from an older version.",
+  missing_file:
+    "The agent tried to read a file inside this skill and the tool result said it does not exist. The skill (or something it links to) points at a file that is not there.",
+  reread_loop:
+    "The agent read the same range of this document three or more times in one transcript, with no edit to it, no compaction, and no new user message in between. It is not keeping what it read.",
+  unused_skill:
+    "This skill was installed for the whole window and no session in its scope loaded it, ran it, or read a file in it, although enough sessions ran there to expect it. Its description may not match how you ask for it.",
+  repeated_correction:
+    "You corrected agents with the same rule in two or more sessions. The rule is not in what the agents load, or it is there and not followed.",
+};
+
+export function scopeFilter(scope: Scope | null, column = "f.scope_project_id"): { sql: string; params: Array<number> } {
+  if (!scope) return { sql: "1", params: [] };
+  return scope.kind === "global" ? { sql: `${column} IS NULL`, params: [] } : { sql: `${column} = ?`, params: [scope.projectId] };
+}
+
+interface TripupRow {
+  tripup_key: string;
+  detector: DetectorName;
+  scope_project_id: number | null;
+  subject: string;
+  title: string;
+  document_id: number | null;
+  applicable: number;
+  findings: number;
+  sessions: number;
+  first_seen: string;
+  last_seen: string;
+  agents: string | null;
+}
+
+export function listTripups(db: Db, scope: Scope | null, key: string | null = null): Tripup[] {
+  const filter = scopeFilter(scope);
+  const rows = db
+    .prepare(
+      `SELECT f.tripup_key, f.detector, f.scope_project_id, f.subject, max(f.title) AS title, max(f.document_id) AS document_id,
+         min(f.applicable) AS applicable, count(*) AS findings, count(DISTINCT f.session_id) AS sessions,
+         min(f.first_ts) AS first_seen, max(f.last_ts) AS last_seen, group_concat(DISTINCT s.agent) AS agents
+       FROM findings f LEFT JOIN sessions s ON s.id = f.session_id
+       WHERE ${filter.sql} ${key === null ? "" : "AND f.tripup_key = ?"}
+       GROUP BY f.tripup_key ORDER BY sessions DESC, last_seen DESC`,
+    )
+    .all(...filter.params, ...(key === null ? [] : [key])) as unknown as TripupRow[];
+  if (rows.length === 0) return [];
+  const documents = documentsById(db, rows.map((row) => row.document_id).filter((id): id is number => id !== null));
+  const projects = projectBreakdown(db, key);
+  return rows.map((row) => {
+    const document = row.document_id === null ? null : (documents.get(row.document_id) ?? null);
+    return {
+      key: row.tripup_key,
+      detector: row.detector,
+      scope: row.scope_project_id === null ? { kind: "global" } : { kind: "project", projectId: row.scope_project_id },
+      subject: row.subject,
+      title: row.title,
+      document,
+      sessions: row.sessions,
+      findings: row.findings,
+      firstSeen: row.first_seen,
+      lastSeen: row.last_seen,
+      agents: row.agents ? (row.agents.split(",").sort() as Agent[]) : [],
+      applicable: row.applicable === 1 && !(document?.readOnly ?? false),
+      projects: projects.get(row.tripup_key) ?? [],
+    };
+  });
+}
+
+export function getTripup(db: Db, key: string): TripupDetail | null {
+  const tripup = listTripups(db, null, key)[0];
+  if (!tripup) return null;
+  const findings = db.prepare("SELECT session_id, event_ids, data FROM findings WHERE tripup_key = ? ORDER BY last_ts DESC").all(key) as Array<{
+    session_id: number | null;
+    event_ids: string;
+    data: string | null;
+  }>;
+  const eventIds = [...new Set(findings.flatMap((f) => JSON.parse(f.event_ids) as number[]))];
+  const members = [...new Set(findings.flatMap((f) => ((f.data ? JSON.parse(f.data) : {}) as { members?: string[] }).members ?? []))];
+  return {
+    ...tripup,
+    explanation: EXPLANATIONS[tripup.detector],
+    evidence: evidence(db, eventIds),
+    ruleLoadedIn: tripup.detector === "repeated_correction" ? ruleLoadedIn(db, key, tripup.subject) : [],
+    members,
+  };
+}
+
+function documentsById(db: Db, ids: number[]): Map<number, TripupDocument> {
+  if (ids.length === 0) return new Map();
+  const rows = db
+    .prepare(`SELECT id, path, rel_path, skill_name, read_only FROM documents WHERE id IN (${ids.map(() => "?").join(",")})`)
+    .all(...ids) as Array<{ id: number; path: string; rel_path: string; skill_name: string | null; read_only: number }>;
+  return new Map(rows.map((row) => [row.id, { id: row.id, path: row.path, relPath: row.rel_path, skillName: row.skill_name, readOnly: row.read_only === 1 }]));
+}
+
+function projectBreakdown(db: Db, key: string | null): Map<string, ProjectCount[]> {
+  const rows = db
+    .prepare(
+      `SELECT f.tripup_key, s.project_id, p.name, count(DISTINCT f.session_id) AS sessions, count(*) AS findings
+       FROM findings f JOIN sessions s ON s.id = f.session_id LEFT JOIN projects p ON p.id = s.project_id
+       ${key === null ? "" : "WHERE f.tripup_key = ?"}
+       GROUP BY f.tripup_key, s.project_id ORDER BY sessions DESC`,
+    )
+    .all(...(key === null ? [] : [key])) as Array<{ tripup_key: string; project_id: number | null; name: string | null; sessions: number; findings: number }>;
+  const out = new Map<string, ProjectCount[]>();
+  for (const row of rows) {
+    const list = out.get(row.tripup_key) ?? [];
+    list.push({ projectId: row.project_id, name: row.name, sessions: row.sessions, findings: row.findings });
+    out.set(row.tripup_key, list);
+  }
+  return out;
+}
+
+/** Up to 10 events, newest first, with the action that produced them and what the result showed. */
+export function evidence(db: Db, eventIds: number[]): EvidenceItem[] {
+  if (eventIds.length === 0) return [];
+  const rows = db
+    .prepare(
+      `SELECT e.id, e.session_id, s.agent, s.project_id, e.ts, e.kind, e.path, e.start_line, e.end_line, e.tool, e.call_id, e.data,
+         e.result_lines, e.result_evidence, e.result_excerpt,
+         (SELECT json_extract(x.data, '$.command') FROM events x WHERE x.call_id = e.call_id AND x.kind = 'exec' LIMIT 1) AS command
+       FROM events e JOIN sessions s ON s.id = e.session_id
+       WHERE e.id IN (${eventIds.map(() => "?").join(",")}) ORDER BY e.ts DESC LIMIT ${MAX_EVIDENCE}`,
+    )
+    .all(...eventIds) as Array<Record<string, unknown>>;
+  return rows.map((row) => {
+    const data = JSON.parse(row.data as string) as Record<string, unknown>;
+    const range = row.start_line ? ` lines ${row.start_line}–${row.end_line ?? "end"}` : "";
+    const action =
+      row.kind === "user_message"
+        ? "User wrote"
+        : typeof row.command === "string"
+          ? `$ ${row.command.slice(0, 400)}`
+          : `${row.tool ?? row.kind} ${row.path ?? ""}${range}`.trim();
+    const excerpt =
+      row.kind === "user_message"
+        ? String(data.text ?? "").slice(0, 400)
+        : ((row.result_excerpt as string | null) ??
+          (row.result_evidence === "empty" ? "(no output)" : row.result_lines !== null ? `${row.result_lines} lines returned` : null));
+    return {
+      eventId: row.id as number,
+      sessionId: row.session_id as number,
+      agent: row.agent as Agent,
+      projectId: row.project_id as number | null,
+      ts: row.ts as string,
+      kind: row.kind as string,
+      path: row.path as string | null,
+      startLine: row.start_line as number | null,
+      endLine: row.end_line as number | null,
+      action,
+      excerpt,
+    };
+  });
+}
+
+/** Lines of documents the corrected sessions touched that already state most of the rule. */
+function ruleLoadedIn(db: Db, key: string, rule: string): TripupDetail["ruleLoadedIn"] {
+  const tokens = ruleTokens(rule);
+  if (tokens.size === 0) return [];
+  const docs = db
+    .prepare(
+      `SELECT DISTINCT d.id, d.path FROM findings f JOIN document_touches t ON t.session_id = f.session_id
+       JOIN documents d ON d.id = t.document_id WHERE f.tripup_key = ? AND d.gone_at IS NULL`,
+    )
+    .all(key) as Array<{ id: number; path: string }>;
+  const found: TripupDetail["ruleLoadedIn"] = [];
+  for (const doc of docs) {
+    const lines = (readTextOrNull(doc.path) ?? "").split("\n");
+    lines.forEach((text, i) => {
+      const lineTokens = ruleTokens(text);
+      let shared = 0;
+      for (const token of tokens) if (lineTokens.has(token)) shared++;
+      if (shared / tokens.size >= 0.6) found.push({ documentId: doc.id, path: doc.path, line: i + 1, text: text.trim().slice(0, 300) });
+    });
+  }
+  return found.slice(0, 10);
+}
+
+/** Global skills first, then projects by session count. */
+export function listScopes(db: Db): ScopeSummary[] {
+  const tripups = new Map(
+    (db.prepare("SELECT scope_project_id, count(DISTINCT tripup_key) AS n FROM findings GROUP BY scope_project_id").all() as Array<{ scope_project_id: number | null; n: number }>).map(
+      (row) => [row.scope_project_id, row.n],
+    ),
+  );
+  const documents = new Map(
+    (db.prepare("SELECT project_id, count(*) AS n FROM documents WHERE gone_at IS NULL GROUP BY project_id").all() as Array<{ project_id: number | null; n: number }>).map(
+      (row) => [row.project_id, row.n],
+    ),
+  );
+  const totalSessions = (db.prepare("SELECT count(*) AS n FROM sessions WHERE project_status != 'ignored'").get() as { n: number }).n;
+  const projects = db
+    .prepare(
+      `SELECT p.id, p.name, p.root, (SELECT count(*) FROM sessions s WHERE s.project_id = p.id) AS sessions FROM projects p ORDER BY sessions DESC, p.name`,
+    )
+    .all() as Array<{ id: number; name: string; root: string; sessions: number }>;
+  return [
+    { scope: { kind: "global" }, key: "global", label: "Global skills", root: null, sessions: totalSessions, tripups: tripups.get(null) ?? 0, documents: documents.get(null) ?? 0 },
+    ...projects.map((p) => ({
+      scope: { kind: "project" as const, projectId: p.id },
+      key: `project:${p.id}`,
+      label: p.name,
+      root: p.root,
+      sessions: p.sessions,
+      tripups: tripups.get(p.id) ?? 0,
+      documents: documents.get(p.id) ?? 0,
+    })),
+  ];
+}

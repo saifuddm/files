@@ -70,6 +70,8 @@ export class IngestStore {
            documents_captured_at = NULL WHERE id = ?`,
       ),
       deleteSessionDocs: db.prepare("DELETE FROM session_documents WHERE session_id = ?"),
+      // Classification results are keyed by message, so they survive re-ingest; everything else is redone.
+      invalidateDetections: db.prepare("DELETE FROM session_detections WHERE session_id = ? AND detector != 'repeated_correction'"),
       updateSessionRemote: db.prepare("UPDATE sessions SET git_remote = ? WHERE id = ? AND git_remote IS NULL"),
       sessionBounds: db.prepare(
         `UPDATE sessions SET started_at = (SELECT min(ts) FROM events WHERE session_id = ?1),
@@ -83,13 +85,13 @@ export class IngestStore {
            session_id = excluded.session_id, kind = excluded.kind, ts = excluded.ts, tool = excluded.tool,
            call_id = excluded.call_id, is_replay = 0, path = excluded.path, start_line = excluded.start_line,
            end_line = excluded.end_line, data = excluded.data,
-           result_lines = NULL, result_evidence = NULL, result_error = NULL, exit_code = NULL
+           result_lines = NULL, result_evidence = NULL, result_error = NULL, exit_code = NULL, result_excerpt = NULL
          WHERE events.is_replay = 1 AND excluded.is_replay = 0`,
       ),
       replayOwner: db.prepare("SELECT session_id FROM events WHERE dedupe_key = ? AND is_replay = 1"),
       eventsByCall: db.prepare("SELECT id, kind, path, data FROM events WHERE call_id = ?"),
       toolByCall: db.prepare("SELECT tool FROM events WHERE call_id = ? AND tool IS NOT NULL AND kind != 'tool_error' LIMIT 1"),
-      applyResult: db.prepare("UPDATE events SET result_lines = ?, result_evidence = ?, result_error = ?, exit_code = ? WHERE id = ?"),
+      applyResult: db.prepare("UPDATE events SET result_lines = ?, result_evidence = ?, result_error = ?, exit_code = ?, result_excerpt = ? WHERE id = ?"),
     };
   }
 
@@ -172,9 +174,10 @@ export class IngestStore {
     return cwd === this.ignoredCwdPrefix.slice(0, -1) || cwd.startsWith(this.ignoredCwdPrefix);
   }
 
-  /** Recomputes a session's first and last event time from its stored events. */
-  updateSessionBounds(id: number) {
+  /** After a session's events changed: recomputes its first and last event time and marks it for detection. */
+  sessionChanged(id: number) {
     this.statements.sessionBounds.run(id);
+    this.statements.invalidateDetections.run(id);
   }
 
   /**
@@ -242,7 +245,7 @@ export class IngestStore {
         { kind: row.kind as EventKind, path: row.path, exact: data.exact ?? false, rangeShared: data.rangeShared ?? false },
         result,
       );
-      this.statements.applyResult.run(r.resultLines, r.evidence, r.resultError === null ? null : r.resultError ? 1 : 0, r.exitCode, row.id);
+      this.statements.applyResult.run(r.resultLines, r.evidence, r.resultError === null ? null : r.resultError ? 1 : 0, r.exitCode, r.resultExcerpt, row.id);
     }
   }
 }

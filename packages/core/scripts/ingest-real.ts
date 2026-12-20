@@ -8,7 +8,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { monitorEventLoopDelay } from "node:perf_hooks";
-import { openCore } from "../src/index.ts";
+import { startCore } from "../src/index.ts";
 
 const keep = process.argv.includes("--keep");
 const dataDir = mkdtempSync(join(tmpdir(), "tripup-real-"));
@@ -20,7 +20,7 @@ let ticks = 0;
 const heartbeat = setInterval(() => ticks++, 100);
 
 const started = performance.now();
-const core = openCore({ home: homedir(), dataDir }, { watch: false, intervalMs: 0 });
+const core = await startCore({ home: homedir(), dataDir }, { watch: false, intervalMs: 0, initialSweep: false });
 const first = await core.ingest.sweep();
 const firstMs = performance.now() - started;
 const secondStarted = performance.now();

@@ -137,4 +137,107 @@ export const MIGRATIONS: readonly string[] = [
   INSERT INTO document_observations (document_id, observed_at, hash)
     SELECT document_id, first_observed_at, hash FROM document_versions;
   `,
+  // Phase 2: detection, fixes, follow-up, settings.
+  `
+  ALTER TABLE events ADD COLUMN result_excerpt TEXT;
+
+  CREATE TABLE settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
+
+  -- What the worker last detected per session and detector. A missing row, an older version, or a
+  -- different last_event_at means the session is detected again.
+  CREATE TABLE session_detections (
+    session_id INTEGER NOT NULL REFERENCES sessions(id),
+    detector TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    last_event_at TEXT,
+    detected_at TEXT NOT NULL,
+    error TEXT,
+    raw_output TEXT,
+    PRIMARY KEY (session_id, detector)
+  );
+
+  -- Which catalog document each event touched (reads, searches, commands naming a skill, skill loads).
+  CREATE TABLE document_touches (
+    session_id INTEGER NOT NULL REFERENCES sessions(id),
+    event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+    document_id INTEGER NOT NULL REFERENCES documents(id),
+    PRIMARY KEY (event_id, document_id)
+  );
+  CREATE INDEX document_touches_doc ON document_touches(document_id, session_id);
+  CREATE INDEX document_touches_session ON document_touches(session_id);
+
+  CREATE TABLE findings (
+    id INTEGER PRIMARY KEY,
+    session_id INTEGER REFERENCES sessions(id),
+    detector TEXT NOT NULL,
+    detector_version INTEGER NOT NULL,
+    tripup_key TEXT NOT NULL,
+    scope_project_id INTEGER REFERENCES projects(id),
+    subject TEXT NOT NULL,
+    title TEXT NOT NULL,
+    document_id INTEGER REFERENCES documents(id),
+    applicable INTEGER NOT NULL,
+    event_ids TEXT NOT NULL,
+    first_ts TEXT NOT NULL,
+    last_ts TEXT NOT NULL,
+    data TEXT
+  );
+  CREATE INDEX findings_session ON findings(session_id, detector);
+  CREATE INDEX findings_tripup ON findings(tripup_key);
+  CREATE INDEX findings_scope ON findings(scope_project_id, detector);
+
+  -- User corrections the detect provider found, keyed by the message's dedupe key (stable across re-ingest).
+  CREATE TABLE corrections (
+    session_id INTEGER NOT NULL REFERENCES sessions(id),
+    message_key TEXT NOT NULL,
+    rule TEXT NOT NULL,
+    applies_tool TEXT,
+    applies_pattern TEXT,
+    PRIMARY KEY (session_id, message_key, rule)
+  );
+
+  CREATE TABLE fix_proposals (
+    id INTEGER PRIMARY KEY,
+    tripup_key TEXT NOT NULL,
+    detector TEXT NOT NULL,
+    scope_project_id INTEGER REFERENCES projects(id),
+    subject TEXT NOT NULL,
+    status TEXT NOT NULL,
+    error TEXT,
+    provider TEXT NOT NULL,
+    model TEXT,
+    kind TEXT,
+    summary TEXT,
+    rationale TEXT,
+    changes TEXT,
+    base_hashes TEXT,
+    diffs TEXT,
+    prompt TEXT NOT NULL,
+    raw_output TEXT,
+    escalated_from INTEGER REFERENCES fix_proposals(id),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX fix_proposals_tripup ON fix_proposals(tripup_key);
+
+  CREATE TABLE applies (
+    id INTEGER PRIMARY KEY,
+    proposal_id INTEGER NOT NULL REFERENCES fix_proposals(id),
+    applied_at TEXT NOT NULL,
+    reverted_at TEXT,
+    files TEXT NOT NULL
+  );
+  CREATE INDEX applies_proposal ON applies(proposal_id);
+
+  CREATE TABLE prompt_acks (
+    role TEXT NOT NULL,
+    scope_key TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    acknowledged_at TEXT NOT NULL,
+    PRIMARY KEY (role, scope_key, provider)
+  );
+  `,
 ];

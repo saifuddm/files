@@ -15,11 +15,23 @@ export interface ResultTarget {
  * (docs/ARCHITECTURE.md, Read evidence).
  */
 export function resultFor(target: ResultTarget, result: ToolResultDraft): EventResult {
-  const base: EventResult = { resultLines: null, evidence: null, resultError: result.isError, exitCode: null };
+  const failed = result.isError || (result.exitCode ?? 0) !== 0;
+  const base: EventResult = { resultLines: null, evidence: null, resultError: result.isError, exitCode: null, resultExcerpt: failed ? excerptOf(result.text, target.path) : null };
   if (target.kind === "exec") return { ...base, exitCode: result.exitCode };
   if (target.kind !== "read") return base;
   const resultLines = target.rangeShared ? null : (result.readMeta?.numLines ?? result.outputLines);
-  return { ...base, resultLines, evidence: readEvidence(target, result, resultLines) };
+  const evidence = readEvidence(target, result, resultLines);
+  return { ...base, resultLines, evidence, resultExcerpt: evidence === "ok" ? null : excerptOf(result.text, target.path) };
+}
+
+const EXCERPT_CHARS = 300;
+
+/** The first evidence line of a result (one naming the event's file first), else its head. */
+function excerptOf(text: string, path: string | null): string | null {
+  const lines = text.split("\n").filter((candidate) => EVIDENCE_LINE.test(candidate));
+  const name = path ? basename(path) : null;
+  const line = (name ? lines.find((candidate) => candidate.includes(name)) : undefined) ?? lines[0] ?? text.trim();
+  return line ? line.trim().slice(0, EXCERPT_CHARS) : null;
 }
 
 function readEvidence(target: ResultTarget, result: ToolResultDraft, resultLines: number | null): ReadEvidence {

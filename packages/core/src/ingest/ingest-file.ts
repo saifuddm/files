@@ -132,7 +132,7 @@ class FileWriter {
           for (const result of out.results) this.store.applyResult(result);
         }
       }
-      for (const id of touched) this.store.updateSessionBounds(id);
+      for (const id of touched) this.store.sessionChanged(id);
       this.store.saveProgress(
         this.row.id,
         {

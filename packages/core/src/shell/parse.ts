@@ -16,6 +16,7 @@ export interface ShellRead {
   exact: boolean;
   /** The command's output is not this read's alone (several reads, or other commands print too). */
   rangeShared: boolean;
+  redirected: boolean;
   via: string;
 }
 
@@ -106,6 +107,7 @@ export function parseShellCommand(command: string, cwd: string | null, home: str
           path,
           exact: read.exact,
           rangeShared: pipeline.stdoutRedirected,
+          redirected: pipeline.stdoutRedirected,
           via: `shell:${read.via}`,
         });
       }

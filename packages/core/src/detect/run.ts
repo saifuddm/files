@@ -1,0 +1,307 @@
+import type { Agent, ReadEvidence } from "@tripup/contracts";
+import { scopeKey } from "@tripup/contracts";
+import { transaction, type Db } from "../db/open.ts";
+import { statOrNull } from "../fs.ts";
+import { generateJson, ProviderError } from "../providers/index.ts";
+import type { SettingsStore } from "../settings.ts";
+import { CatalogIndex, type Skill } from "./catalog-index.ts";
+import {
+  ClassifyOutput,
+  classifyPrompt,
+  clusterCorrections,
+  correctionCandidates,
+  correctionsFromOutput,
+  type StoredCorrection,
+} from "./corrections.ts";
+import { DETECTOR_VERSIONS, detectSession, SESSION_DETECTORS, tripupKey, type DetectEnv, type DetectEvent, type FindingDraft } from "./detectors.ts";
+import { UNUSED_SKILL_WINDOW_DAYS, unusedSkillFindings } from "./unused-skill.ts";
+import { isAcknowledged } from "../acks.ts";
+
+/**
+ * Detection in the ingest worker, after each sweep (docs/ARCHITECTURE.md, Detectors). Sessions idle
+ * for 30 minutes whose detection is missing, from an older detector version, or older than their
+ * last event are detected again; each session's findings and touches are replaced in one
+ * transaction. Scope-level unused_skill findings are recomputed every pass. repeated_correction
+ * classifies a bounded number of sessions per pass with the `detect` provider.
+ */
+
+export const IDLE_MS = 30 * 60 * 1000;
+const BATCH_SESSIONS = 100;
+/** Classification calls per pass, newest sessions first, so ingest is never starved for long. */
+export const CLASSIFY_PER_PASS = 20;
+/** A failed classification is retried after this long. */
+const CLASSIFY_RETRY_MS = 6 * 60 * 60 * 1000;
+
+export interface DetectionStats {
+  sessionsDetected: number;
+  sessionsClassified: number;
+  classificationsFailed: number;
+}
+
+export interface DetectionOptions {
+  now?: () => number;
+  classifyPerPass?: number;
+}
+
+type EventRow = { id: number; source_file_id: number; kind: string; ts: string; path: string | null; start_line: number | null; end_line: number | null; result_evidence: string | null; call_id: string | null; dedupe_key: string | null; data: string };
+
+export class Detection {
+  private readonly db: Db;
+  private readonly env: DetectEnv;
+  private readonly settings: SettingsStore;
+  private readonly now: () => number;
+  private readonly classifyPerPass: number;
+
+  constructor(db: Db, env: DetectEnv, settings: SettingsStore, options: DetectionOptions = {}) {
+    this.db = db;
+    this.env = env;
+    this.settings = settings;
+    this.now = options.now ?? Date.now;
+    this.classifyPerPass = options.classifyPerPass ?? CLASSIFY_PER_PASS;
+  }
+
+  async run(): Promise<DetectionStats> {
+    const index = CatalogIndex.load(this.db);
+    const sessionsDetected = this.detectSessions(index);
+    this.detectUnusedSkills(index);
+    const classified = await this.classify();
+    return { sessionsDetected, ...classified };
+  }
+
+  private idleBefore() {
+    return new Date(this.now() - IDLE_MS).toISOString();
+  }
+
+  private loadEvents(sessionId: number) {
+    return loadSessionEvents(this.db, sessionId);
+  }
+
+  /** Per-session detectors for every idle session whose detection is stale. */
+  private detectSessions(index: CatalogIndex): number {
+    const detectors = SESSION_DETECTORS.map((name) => `'${name}:${DETECTOR_VERSIONS[name]}'`).join(", ");
+    const pending = this.db
+      .prepare(
+        `SELECT s.id, s.agent, s.project_id, s.root, s.last_event_at FROM sessions s
+         WHERE s.project_status != 'ignored' AND s.last_event_at IS NOT NULL AND s.last_event_at <= ?
+           AND (SELECT count(*) FROM session_detections d WHERE d.session_id = s.id AND d.last_event_at = s.last_event_at
+                AND d.detector || ':' || d.version IN (${detectors})) < ${SESSION_DETECTORS.length}
+         ORDER BY s.last_event_at DESC`,
+      )
+      .all(this.idleBefore()) as Array<{ id: number; agent: Agent; project_id: number | null; root: string | null; last_event_at: string }>;
+    const deleteTouches = this.db.prepare("DELETE FROM document_touches WHERE session_id = ?");
+    const insertTouch = this.db.prepare("INSERT OR IGNORE INTO document_touches (session_id, event_id, document_id) VALUES (?, ?, ?)");
+    const deleteFindings = this.db.prepare(`DELETE FROM findings WHERE session_id = ? AND detector IN (${SESSION_DETECTORS.map((d) => `'${d}'`).join(", ")})`);
+    const markDetected = this.markDetected();
+    const insertFinding = this.insertFinding();
+    for (let start = 0; start < pending.length; start += BATCH_SESSIONS) {
+      const batch = pending.slice(start, start + BATCH_SESSIONS).map((session) => {
+        const place = { projectId: session.project_id, root: session.root };
+        return { session, result: detectSession({ id: session.id, agent: session.agent, ...place, events: this.loadEvents(session.id) }, index, this.env) };
+      });
+      const now = new Date(this.now()).toISOString();
+      transaction(this.db, () => {
+        for (const { session, result } of batch) {
+          deleteTouches.run(session.id);
+          for (const touch of result.touches) insertTouch.run(session.id, touch.eventId, touch.documentId);
+          deleteFindings.run(session.id);
+          for (const finding of result.findings) insertFinding(finding);
+          for (const detector of SESSION_DETECTORS) markDetected.run(session.id, detector, DETECTOR_VERSIONS[detector], session.last_event_at, now, null, null);
+        }
+      });
+    }
+    return pending.length;
+  }
+
+  /** Scope-level: recomputed every pass, since the window moves with time. */
+  private detectUnusedSkills(index: CatalogIndex) {
+    const windowStart = new Date(this.now() - UNUSED_SKILL_WINDOW_DAYS * 24 * 60 * 60 * 1000).toISOString();
+    const counts = this.db
+      .prepare("SELECT project_id, count(*) AS n FROM sessions WHERE project_status != 'ignored' AND started_at >= ? GROUP BY project_id")
+      .all(windowStart) as Array<{ project_id: number | null; n: number }>;
+    const total = counts.reduce((sum, row) => sum + row.n, 0);
+    const byProject = new Map(counts.map((row) => [row.project_id, row.n]));
+    const touched = new Set(
+      (this.db
+        .prepare("SELECT DISTINCT t.document_id FROM document_touches t JOIN sessions s ON s.id = t.session_id WHERE s.started_at >= ?")
+        .all(windowStart) as Array<{ document_id: number }>).map((row) => row.document_id),
+    );
+    const findings = unusedSkillFindings(index, {
+      windowStart,
+      windowEnd: new Date(this.now()).toISOString(),
+      sessionsInScope: (projectId) => (projectId === null ? total : (byProject.get(projectId) ?? 0)),
+      touchedDocumentIds: touched,
+      installedAt: (skill) => installedAt(skill),
+    });
+    const insertFinding = this.insertFinding();
+    transaction(this.db, () => {
+      this.db.prepare("DELETE FROM findings WHERE detector = 'unused_skill'").run();
+      for (const finding of findings) insertFinding(finding);
+    });
+  }
+
+  /** repeated_correction: classify a bounded batch of candidate sessions, then re-cluster their scopes. */
+  private async classify(): Promise<Omit<DetectionStats, "sessionsDetected">> {
+    const stats = { sessionsClassified: 0, classificationsFailed: 0 };
+    if (this.classifyPerPass === 0) return stats;
+    const choice = await this.settings.resolve("detect");
+    if (!choice) return stats;
+    const version = DETECTOR_VERSIONS.repeated_correction;
+    const pending = this.db
+      .prepare(
+        `SELECT s.id, s.project_id, s.last_event_at FROM sessions s
+         LEFT JOIN session_detections d ON d.session_id = s.id AND d.detector = 'repeated_correction'
+         WHERE s.project_status = 'resolved' AND s.last_event_at <= ?
+           AND EXISTS (SELECT 1 FROM events e WHERE e.session_id = s.id AND e.kind = 'user_message')
+           AND (d.session_id IS NULL OR d.version != ? OR d.last_event_at IS NOT s.last_event_at OR (d.error IS NOT NULL AND d.detected_at < ?))
+         ORDER BY s.last_event_at DESC`,
+      )
+      .all(this.idleBefore(), version, new Date(this.now() - CLASSIFY_RETRY_MS).toISOString()) as Array<{ id: number; project_id: number; last_event_at: string }>;
+    const markDetected = this.markDetected();
+    const touchedScopes = new Set<number>();
+    // Prompts leave this Mac only for scopes whose prompt the user has seen and acknowledged.
+    const acknowledged = new Map<number, boolean>();
+    const mayClassify = (projectId: number) => {
+      if (choice.provider.local) return true;
+      let ok = acknowledged.get(projectId);
+      if (ok === undefined) acknowledged.set(projectId, (ok = isAcknowledged(this.db, "detect", scopeKey({ kind: "project", projectId }), choice.provider.id)));
+      return ok;
+    };
+    for (const session of pending) {
+      if (stats.sessionsClassified + stats.classificationsFailed >= this.classifyPerPass) break;
+      if (!mayClassify(session.project_id)) continue;
+      const candidates = correctionCandidates(this.loadEvents(session.id));
+      const now = () => new Date(this.now()).toISOString();
+      if (candidates.length === 0) {
+        transaction(this.db, () => {
+          this.db.prepare("DELETE FROM corrections WHERE session_id = ?").run(session.id);
+          markDetected.run(session.id, "repeated_correction", version, session.last_event_at, now(), null, null);
+        });
+        touchedScopes.add(session.project_id);
+        continue;
+      }
+      try {
+        const { value, raw } = await generateJson(choice.provider, {
+          prompt: classifyPrompt(candidates),
+          schema: ClassifyOutput,
+          model: choice.model,
+          effort: "low",
+          role: "detect",
+        });
+        const corrections = correctionsFromOutput(value, candidates);
+        transaction(this.db, () => {
+          this.db.prepare("DELETE FROM corrections WHERE session_id = ?").run(session.id);
+          const insert = this.db.prepare("INSERT OR IGNORE INTO corrections (session_id, message_key, rule, applies_tool, applies_pattern) VALUES (?, ?, ?, ?, ?)");
+          for (const c of corrections) insert.run(session.id, c.messageKey, c.rule, c.tool, c.pattern);
+          markDetected.run(session.id, "repeated_correction", version, session.last_event_at, now(), null, raw.slice(0, 20_000));
+        });
+        stats.sessionsClassified++;
+        touchedScopes.add(session.project_id);
+      } catch (error) {
+        const raw = error instanceof ProviderError ? error.raw : null;
+        markDetected.run(session.id, "repeated_correction", version, session.last_event_at, now(), (error as Error).message.slice(0, 1000), raw?.slice(0, 20_000) ?? null);
+        stats.classificationsFailed++;
+      }
+    }
+    for (const projectId of touchedScopes) this.clusterScope(projectId);
+    return stats;
+  }
+
+  /** Replaces a project's repeated_correction findings with a fresh clustering of its corrections. */
+  private clusterScope(projectId: number) {
+    const corrections = this.db
+      .prepare(
+        `SELECT c.session_id, e.id AS event_id, e.ts, c.rule FROM corrections c
+         JOIN sessions s ON s.id = c.session_id JOIN events e ON e.dedupe_key = c.message_key
+         WHERE s.project_id = ?`,
+      )
+      .all(projectId) as Array<{ session_id: number; event_id: number; ts: string; rule: string }>;
+    const stored: StoredCorrection[] = corrections.map((row) => ({ sessionId: row.session_id, scopeProjectId: projectId, eventId: row.event_id, ts: row.ts, rule: row.rule }));
+    const findings = clusterCorrections(stored);
+    const insertFinding = this.insertFinding();
+    transaction(this.db, () => {
+      this.db.prepare("DELETE FROM findings WHERE detector = 'repeated_correction' AND scope_project_id = ?").run(projectId);
+      for (const finding of findings) insertFinding(finding);
+    });
+  }
+
+  private markDetected() {
+    return this.db.prepare(
+      `INSERT INTO session_detections (session_id, detector, version, last_event_at, detected_at, error, raw_output) VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (session_id, detector) DO UPDATE SET version = excluded.version, last_event_at = excluded.last_event_at,
+         detected_at = excluded.detected_at, error = excluded.error, raw_output = excluded.raw_output`,
+    );
+  }
+
+  private insertFinding() {
+    const statement = this.db.prepare(
+      `INSERT INTO findings (session_id, detector, detector_version, tripup_key, scope_project_id, subject, title, document_id, applicable, event_ids, first_ts, last_ts, data)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    return (finding: FindingDraft) =>
+      statement.run(
+        finding.sessionId,
+        finding.detector,
+        DETECTOR_VERSIONS[finding.detector],
+        tripupKey(finding.detector, finding.scopeProjectId, finding.subject),
+        finding.scopeProjectId,
+        finding.subject,
+        finding.title,
+        finding.documentId,
+        finding.applicable ? 1 : 0,
+        JSON.stringify(finding.eventIds),
+        finding.firstTs,
+        finding.lastTs,
+        finding.data === null ? null : JSON.stringify(finding.data),
+      );
+  }
+}
+
+/** A session's events in detection order: by transcript, then time, then id. */
+export function loadSessionEvents(db: Db, sessionId: number): Array<DetectEvent & { dedupeKey: string | null }> {
+  const rows = db
+    .prepare(
+      `SELECT id, source_file_id, kind, ts, path, start_line, end_line, result_evidence, call_id, dedupe_key, data
+       FROM events WHERE session_id = ? ORDER BY source_file_id, ts, id`,
+    )
+    .all(sessionId) as unknown as EventRow[];
+  return rows.map((row) => ({
+    id: row.id,
+    sourceFileId: row.source_file_id,
+    kind: row.kind,
+    ts: row.ts,
+    path: row.path,
+    startLine: row.start_line,
+    endLine: row.end_line,
+    evidence: row.result_evidence as ReadEvidence | null,
+    callId: row.call_id,
+    dedupeKey: row.dedupe_key,
+    data: JSON.parse(row.data) as Record<string, unknown>,
+  }));
+}
+
+/**
+ * The classification prompt for the newest idle session in a project that has candidate messages,
+ * shown before the first send; null when the project has none yet.
+ */
+export function detectPromptSample(db: Db, projectId: number, now = Date.now()): string | null {
+  const sessions = db
+    .prepare(
+      `SELECT s.id FROM sessions s WHERE s.project_id = ? AND s.last_event_at <= ?
+         AND EXISTS (SELECT 1 FROM events e WHERE e.session_id = s.id AND e.kind = 'user_message')
+       ORDER BY s.last_event_at DESC LIMIT 50`,
+    )
+    .all(projectId, new Date(now - IDLE_MS).toISOString()) as Array<{ id: number }>;
+  for (const session of sessions) {
+    const candidates = correctionCandidates(loadSessionEvents(db, session.id));
+    if (candidates.length > 0) return classifyPrompt(candidates);
+  }
+  return null;
+}
+
+/** When a skill was first known to exist: Tripup's first observation, or the SKILL.md file's birth if earlier. */
+function installedAt(skill: Skill): string | null {
+  if (!skill.skillMd) return null;
+  const born = statOrNull(skill.skillMd.path)?.birthtimeMs;
+  const birth = born && born > 0 ? new Date(born).toISOString() : null;
+  return birth && birth < skill.skillMd.firstObservedAt ? birth : skill.skillMd.firstObservedAt;
+}

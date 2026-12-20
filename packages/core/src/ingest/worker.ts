@@ -1,12 +1,12 @@
 import { parentPort, workerData } from "node:worker_threads";
-import type { CorePaths } from "../paths.ts";
 import { Sweeper } from "./sweep.ts";
-import type { WorkerReply, WorkerRequest } from "./service.ts";
+import type { WorkerData, WorkerReply, WorkerRequest } from "./service.ts";
 
 /** Entry point of the ingest worker thread: runs sweeps one at a time on its own SQLite connection. */
 
 const port = parentPort!;
-const sweeper = new Sweeper(workerData as CorePaths);
+const data = workerData as WorkerData;
+const sweeper = new Sweeper(data.paths, data.classify ? {} : { classifyPerPass: 0 });
 let queue = Promise.resolve();
 const reply = (message: WorkerReply) => port.postMessage(message);
 

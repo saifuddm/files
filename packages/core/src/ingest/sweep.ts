@@ -14,6 +14,9 @@ import { codexAdapter } from "./codex.ts";
 import { discoverSources } from "./discover.ts";
 import { ingestAntigravity, ingestJsonl, needsIngest, type DiscoveredFile } from "./ingest-file.ts";
 import { IngestStore } from "./store.ts";
+import { Detection, type DetectionOptions } from "../detect/run.ts";
+import { createProviders, OLLAMA_URL, type Providers } from "../providers/index.ts";
+import { SettingsStore } from "../settings.ts";
 
 const PARSER_VERSIONS: Record<Agent, number> = {
   claude: claudeAdapter.parserVersion,
@@ -21,6 +24,11 @@ const PARSER_VERSIONS: Record<Agent, number> = {
   antigravity: ANTIGRAVITY_PARSER_VERSION,
 };
 const CALL_TOOLS_LIMIT = 100_000;
+
+export interface SweepOptions extends DetectionOptions {
+  /** Test seam: providers for repeated_correction classification. */
+  providers?: Providers;
+}
 
 export interface WatchPath {
   path: string;
@@ -48,13 +56,16 @@ export class Sweeper {
   /** Tool names of recent calls; misses fall back to the stored events. */
   private readonly callTools = new Map<string, string>();
   private readonly env: AdapterEnv;
+  private readonly settings: SettingsStore;
+  private readonly detection: Detection;
 
-  constructor(paths: CorePaths) {
+  constructor(paths: CorePaths, options: SweepOptions = {}) {
     this.home = paths.home;
     this.db = openDatabase(join(paths.dataDir, DB_FILE_NAME));
     const runDir = providerRunDir(paths.dataDir);
     mkdirSync(runDir, { recursive: true });
     this.ingest = new IngestStore(this.db, realpathOrNull(runDir) ?? runDir);
+    this.settings = new SettingsStore(this.db, options.providers ?? createProviders({ home: paths.home, runDir, ollamaUrl: OLLAMA_URL }));
     this.catalog = new CatalogStore(this.db);
     this.resolver = new ProjectResolver(paths.home);
     this.env = {
@@ -70,6 +81,7 @@ export class Sweeper {
         return real;
       },
     };
+    this.detection = new Detection(this.db, { home: paths.home, realpath: this.env.realpath }, this.settings, options);
   }
 
   close() {
@@ -90,13 +102,17 @@ export class Sweeper {
       parseErrors: 0,
       sessionsResolved: 0,
       documentsChanged: 0,
+      sessionsDetected: 0,
+      sessionsClassified: 0,
+      classificationsFailed: 0,
       errors: [],
     };
     this.realpaths.clear();
     if (this.callTools.size > CALL_TOOLS_LIMIT) this.callTools.clear();
     this.resolver.newSweep();
 
-    const files = discoverSources(this.home);
+    const sources = this.settings.sources();
+    const files = discoverSources(this.home).filter((file) => sources[file.agent]);
     stats.filesSeen = files.length;
     const rows = new Map(this.ingest.allSourceFiles().map((row) => [row.path, row]));
     const onDisk = new Set(files.map((file) => file.path));
@@ -132,6 +148,7 @@ export class Sweeper {
     stats.sessionsResolved = this.resolveSessions();
     stats.documentsChanged = this.syncCatalog();
     this.captureSessionDocuments();
+    Object.assign(stats, await this.detection.run());
     stats.elapsedMs = Date.now() - startedAt.getTime();
     return { stats, watchPaths: this.watchPaths() };
   }
@@ -168,6 +185,7 @@ export class Sweeper {
       "INSERT INTO projects (root, name, remote_url, created_at) VALUES (?, ?, ?, ?) ON CONFLICT (root) DO UPDATE SET remote_url = coalesce(projects.remote_url, excluded.remote_url) RETURNING id",
     );
     const resolved = this.db.prepare("UPDATE sessions SET project_id = ?, project_status = 'resolved', project_via = ?, root = ? WHERE id = ?");
+    const redetect = this.db.prepare("DELETE FROM session_detections WHERE session_id = ? AND detector != 'repeated_correction'");
     const unassigned = this.db.prepare("UPDATE sessions SET project_status = 'unassigned' WHERE id = ?");
     let count = 0;
     transaction(this.db, () => {
@@ -182,6 +200,7 @@ export class Sweeper {
           byRoot.set(resolution.project, projectId);
         }
         resolved.run(projectId, resolution.via, resolution.root, session.id);
+        redetect.run(session.id);
         count++;
       }
     });

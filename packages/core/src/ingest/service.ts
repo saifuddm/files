@@ -16,12 +16,20 @@ export type WorkerReply =
   | { type: "failed"; id: number; message: string }
   | { type: "progress"; id: number; done: number; total: number };
 
+export interface WorkerData {
+  paths: CorePaths;
+  classify: boolean;
+}
+
 export interface IngestOptions {
+  /** Classify user corrections with the `detect` provider (repeated_correction). Default true. */
+  classify?: boolean;
   /** Follow source and document dirs with fs.watch. Default true. */
   watch?: boolean;
   /** Periodic sweep interval; 0 disables it. Default 5 minutes. */
   intervalMs?: number;
   debounceMs?: number;
+  onStart?: () => void;
   onProgress?: (done: number, total: number) => void;
   onSweep?: (stats: SweepStats) => void;
   onError?: (message: string) => void;
@@ -41,7 +49,7 @@ interface Pending {
 }
 
 export function startIngest(paths: CorePaths, options: IngestOptions = {}): IngestService {
-  const worker = new Worker(new URL("./worker.ts", import.meta.url), { workerData: paths });
+  const worker = new Worker(new URL("./worker.ts", import.meta.url), { workerData: { paths, classify: options.classify ?? true } satisfies WorkerData });
   const watchers = new Map<string, FSWatcher>();
   let nextId = 1;
   let running: Pending | null = null;
@@ -72,6 +80,7 @@ export function startIngest(paths: CorePaths, options: IngestOptions = {}): Inge
 
   const start = (job: Pending) => {
     running = job;
+    options.onStart?.();
     worker.postMessage({ type: "sweep", id: job.id } satisfies WorkerRequest);
   };
 
