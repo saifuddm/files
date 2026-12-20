@@ -1,4 +1,4 @@
-import { documentLabel, scopeKey, type CoreStatus, type DocumentUsage, type FixProposal, type Followup, type FollowupDetail, type ScopeSummary, type SweepStats, type Tripup, type TripupDetail } from "@tripup/contracts";
+import { documentLabel, fixableMembers, scopeKey, unusedSkillGroups, type CoreStatus, type DocumentUsage, type FixProposal, type Followup, type FollowupDetail, type ScopeSummary, type SweepStats, type Tripup, type TripupDetail } from "@tripup/contracts";
 import { ago, shortKey, table, tildify, truncate } from "./format.ts";
 
 /** Human output for each kind of API data. `--json` prints the data itself. */
@@ -66,9 +66,16 @@ const shellWord = (word: string) => (/^[\w@%+=:,./~-]+$/.test(word) ? word : `'$
 
 /** How to fix a trip-up from the CLI: a roll-up of skills is fixed one member at a time. */
 function fixHint(t: TripupDetail): string {
-  if (!t.applicable) return "Fix: none (read-only documents or a plugin roll-up)";
+  if (!t.applicable) {
+    return t.manualOnlyMembers.length > 0
+      ? "Fix: none (every skill here is manual-only; agents never load them on their own)"
+      : "Fix: none (read-only documents or a plugin roll-up)";
+  }
   const command = `tripup fix generate ${shortKey(t.key)}`;
-  if (t.fixPerMember && t.members[0] !== undefined) return `Fix: ${command} --member ${shellWord(t.members[0])} --wait (one member at a time; members below)`;
+  const first = fixableMembers(t)[0];
+  if (t.fixPerMember && first !== undefined) {
+    return `Fix: ${command} --member ${shellWord(first)} --wait (one skill at a time, only those agents can load; see below)`;
+  }
   return `Fix: ${command} --wait`;
 }
 
@@ -85,7 +92,11 @@ export function tripupText(t: TripupDetail, labels: Labels): string {
   if (projects.length > 1 || (t.scope.kind === "global" && projects.length > 0)) {
     lines.push("", "Where it happens:", table(["PROJECT", "SESSIONS", "FINDINGS"], projects.map((p) => [p.name ?? "(no project)", p.sessions, p.findings])));
   }
-  if (t.members.length > 0) lines.push("", "Members:", ...t.members.slice(0, 20).map((m) => `  ${tildify(m)}`), ...(t.members.length > 20 ? [`  … ${t.members.length - 20} more`] : []));
+  const list = (members: string[]) => [...members.slice(0, 20).map((m) => `  ${tildify(m)}`), ...(members.length > 20 ? [`  … ${members.length - 20} more`] : [])];
+  const groups = unusedSkillGroups(t);
+  if (groups.length > 0) {
+    for (const group of groups) lines.push("", group.fixable ? `${group.heading}:` : group.heading, ...list(group.members));
+  } else if (t.members.length > 0) lines.push("", "Members:", ...list(t.members));
   if (t.ruleLoadedIn.length > 0) {
     lines.push("", "Rule already loaded from:", ...t.ruleLoadedIn.map((r) => `  ${tildify(r.path)}:${r.line}  ${truncate(r.text, 100)}`));
   }

@@ -1,7 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { DetectorName, type ApiClient } from "@tripup/contracts";
+import { DetectorName, unusedSkillGroups, type ApiClient } from "@tripup/contracts";
 import { CORE_VERSION } from "@tripup/core";
 import { withCore } from "./connection.ts";
 import { CliError, errorOf, type Context } from "./context.ts";
@@ -74,11 +74,16 @@ export function createMcpServer(ctx: Context): McpServer {
     {
       title: "Get a trip-up",
       description:
-        "Get one trip-up in detail: what the detector saw in plain words, up to 10 pieces of evidence (the agent's action and what the tool result showed), the per-project breakdown for global trip-ups, missing paths or unused plugin skills (members), and for repeated corrections the loaded documents that already state the rule.",
+        "Get one trip-up in detail: what the detector saw in plain words, up to 10 pieces of evidence (the agent's action and what the tool result showed), the per-project breakdown for global trip-ups, missing paths or unused skills (members), and for repeated corrections the loaded documents that already state the rule. For a roll-up of unused skills, memberGroups splits the members into skills agents can load but didn't (fixable one at a time with propose_fix and member) and manual-only skills (disable-model-invocation: true), which agents never load and which have no fix.",
       inputSchema: { key: z.string().min(4).describe("The trip-up key from list_tripups (or a unique prefix of at least 4 characters).") },
       annotations: READ,
     },
-    ({ key }) => call(async (client) => client.tripup(await resolveTripupKey(client, key))),
+    ({ key }) =>
+      call(async (client) => {
+        const detail = await client.tripup(await resolveTripupKey(client, key));
+        const memberGroups = unusedSkillGroups(detail);
+        return memberGroups.length > 0 ? { ...detail, memberGroups } : detail;
+      }),
   );
 
   server.registerTool(

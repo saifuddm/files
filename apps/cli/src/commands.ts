@@ -1,5 +1,5 @@
 import type { ParseArgsOptionsConfig } from "node:util";
-import { ApiError, ProviderId, ProviderRole, scopeKey, type ApiClient, type PromptPreview, type Settings, type SettingsPatch } from "@tripup/contracts";
+import { ApiError, fixableMembers, ProviderId, ProviderRole, scopeKey, type ApiClient, type PromptPreview, type Settings, type SettingsPatch } from "@tripup/contracts";
 import { acquireCore, connectToCore, CoreLockedError, type Core } from "@tripup/core";
 import { coreOptionsFor, LOCK_WAIT_MS, viaNote, withCore } from "./connection.ts";
 import { CliError, usageError, type Context } from "./context.ts";
@@ -369,8 +369,10 @@ async function sampleFixPrompt(client: ApiClient, scope: string, key: string | u
     if (!first) throw new CliError("not_found", `no fixable trip-up in ${scope} to preview a fix prompt with`);
     tripup = await client.tripup(first.key);
   }
+  if (!tripup.applicable) throw new CliError("conflict", `trip-up ${shortKey(tripup.key)} has nothing to fix${tripup.manualOnlyMembers.length > 0 ? ": every skill in it is manual-only" : ""}`);
   if (member !== undefined || !tripup.fixPerMember) return client.fixPrompt(tripup.key, undefined, member);
-  for (const candidate of tripup.members) {
+  // Manual-only members have no fix: never the default.
+  for (const candidate of fixableMembers(tripup)) {
     try {
       return await client.fixPrompt(tripup.key, undefined, candidate);
     } catch (error) {

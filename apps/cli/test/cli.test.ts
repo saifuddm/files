@@ -290,12 +290,14 @@ describe("fixes from the CLI", () => {
   it("acks and generates one member of a roll-up of skills at a time (--member)", async () => {
     const t = testContext();
     await t.json("scan");
-    // A roll-up of two unused skills, as the unused_skill detector writes it.
+    // A roll-up of three unused skills, as the unused_skill detector writes it; the first is manual-only.
     const db = new DatabaseSync(join(t.dataDir, "tripup.db"));
     const doc = db.prepare("SELECT id, skill_dir FROM documents WHERE path = ?").get(t.skill) as { id: number; skill_dir: string };
+    const manual = "/a/skills/release";
     const skills = [
-      { member: doc.skill_dir, name: "demo", documentId: doc.id },
-      { member: "/elsewhere/skills/other", name: "other", documentId: doc.id },
+      { member: manual, name: "release", documentId: doc.id, userOnly: true },
+      { member: doc.skill_dir, name: "demo", documentId: doc.id, userOnly: false },
+      { member: "/elsewhere/skills/other", name: "other", documentId: doc.id, userOnly: false },
     ];
     db.prepare(
       `INSERT INTO findings (session_id, detector, detector_version, tripup_key, scope_project_id, subject, title, document_id, applicable, event_ids, first_ts, last_ts, data)
@@ -307,7 +309,7 @@ describe("fixes from the CLI", () => {
       await createApiClient({ baseUrl: core.url, token: core.info.token }).updateSettings({ fix: { provider: "claude", model: "sonnet" } });
       t.ctx.io.interactive = true;
       t.ctx.io.confirm = async () => true;
-      // The default sample is a member that can be fixed on its own.
+      // The default sample is a member that can be fixed on its own, never the manual-only one.
       const ack = await t.cli("ack", "fix", "global", "--tripup", "rollup");
       expect(ack.code).toBe(0);
       expect(ack.stdout).toContain("Skill demo unused in 25 sessions");
@@ -320,7 +322,20 @@ describe("fixes from the CLI", () => {
 
       // show prints the per-member command, and no empty "Where it happens".
       const shown = await t.cli("tripup", "show", "rollup");
-      expect(shown.stdout).toContain(`Fix: tripup fix generate rollup --member ${doc.skill_dir} --wait (one member at a time; members below)`);
+      expect(shown.stdout).toContain(`Fix: tripup fix generate rollup --member ${doc.skill_dir} --wait (one skill at a time, only those agents can load; see below)`);
+      // Members in two groups.
+      expect(shown.stdout).toContain(["Agents can load these, but didn't (2):", `  ${doc.skill_dir}`, "  /elsewhere/skills/other"].join("\n"));
+      expect(shown.stdout).toContain(
+        [
+          "Manual-only (1): you have to invoke these yourself (`disable-model-invocation: true`), so agents never load them. If you didn't use them either, consider removing them.",
+          `  ${manual}`,
+        ].join("\n"),
+      );
+      expect(shown.stdout).not.toContain("Members:");
+      // The manual-only member is refused with why.
+      const manualAck = await t.cli("ack", "fix", "global", "--tripup", "rollup", "--member", manual);
+      expect(manualAck.code).toBe(2);
+      expect(manualAck.stderr).toMatch(/is manual-only, so there is no fix for it/);
       expect(shown.stdout).not.toContain("Where it happens");
       expect(shown.stdout).toMatch(/^0 sessions, 1 finding · /m);
 
@@ -330,8 +345,31 @@ describe("fixes from the CLI", () => {
       const generated = await t.json("fix", "generate", "rollup", "--member", doc.skill_dir, "--wait");
       expect(generated.body.error).toBeUndefined();
       expect(FixProposal.parse(generated.body.data)).toMatchObject({ status: "ready", member: doc.skill_dir });
+      expect((await t.json("fix", "generate", "rollup", "--member", manual, "--wait")).body.error).toMatchObject({ code: "bad_request", message: expect.stringMatching(/manual-only/) });
     } finally {
       await core.close();
     }
+  });
+
+  it("says there is nothing to fix when every skill of a roll-up is manual-only", async () => {
+    const t = testContext();
+    await t.json("scan");
+    const db = new DatabaseSync(join(t.dataDir, "tripup.db"));
+    const doc = db.prepare("SELECT id FROM documents WHERE path = ?").get(t.skill) as { id: number };
+    const skills = [{ member: "/a/skills/release", name: "release", documentId: doc.id, userOnly: true }];
+    db.prepare(
+      `INSERT INTO findings (session_id, detector, detector_version, tripup_key, scope_project_id, subject, title, document_id, applicable, event_ids, first_ts, last_ts, data)
+       VALUES (NULL, 'unused_skill', 3, 'manual', NULL, 'unused-skills', 'Skill release unused in 25 sessions over 30 days (manual-only)', NULL, 0, '[]', '2026-11-20', '2026-12-20', ?)`,
+    ).run(JSON.stringify({ members: skills.map((s) => s.member), skills, sessions: 25 }));
+    db.close();
+    const shown = await t.cli("tripup", "show", "manual");
+    expect(shown.stdout).toContain("Fix: none (every skill here is manual-only; agents never load them on their own)");
+    expect(shown.stdout).not.toContain("Agents can load these");
+    expect(shown.stdout).toMatch(/^Manual-only \(1\): you have to invoke .* consider removing them\.\n  \/a\/skills\/release$/m);
+    t.ctx.io.interactive = true;
+    t.ctx.io.confirm = async () => true;
+    const ack = await t.cli("ack", "fix", "global", "--tripup", "manual");
+    expect(ack.code).toBe(1);
+    expect(ack.stderr).toMatch(/has nothing to fix: every skill in it is manual-only/);
   });
 });

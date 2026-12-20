@@ -1,4 +1,4 @@
-import { UNUSED_SKILL_GROUPS, type Agent, type DetectorName, type EvidenceItem, type ProjectCount, type Scope, type ScopeSummary, type Tripup, type TripupDetail, type TripupDocument } from "@tripup/contracts";
+import { UNUSED_SKILL_GROUPS, unusedSkillGroupHeading, type Agent, type DetectorName, type EvidenceItem, type ProjectCount, type Scope, type ScopeSummary, type Tripup, type TripupDetail, type TripupDocument } from "@tripup/contracts";
 import type { Db } from "../db/open.ts";
 import { basename } from "node:path";
 import { readTextOrNull } from "../fs.ts";
@@ -118,10 +118,10 @@ function unusedSkillsExplanation(loadable: number, manual: number): string {
   ];
   if (loadable > 0) {
     parts.push(
-      `${UNUSED_SKILL_GROUPS.agentLoadable} (${loadable}): ${loadable === 1 ? "its description" : "their descriptions"} may not match how you ask for ${loadable === 1 ? "it" : "them"}; each is fixed on its own.`,
+      `${unusedSkillGroupHeading(UNUSED_SKILL_GROUPS.agentLoadable, loadable)}: ${loadable === 1 ? "its description" : "their descriptions"} may not match how you ask for ${loadable === 1 ? "it" : "them"}; each is fixed on its own.`,
     );
   }
-  if (manual > 0) parts.push(`${UNUSED_SKILL_GROUPS.manualOnly.replace(/^Manual-only:/, `Manual-only (${manual}):`)} There is no fix for ${manual === 1 ? "it" : "them"} here.`);
+  if (manual > 0) parts.push(`${unusedSkillGroupHeading(UNUSED_SKILL_GROUPS.manualOnly, manual)} There is no fix for ${manual === 1 ? "it" : "them"} here.`);
   return parts.join(" ");
 }
 

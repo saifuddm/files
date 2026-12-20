@@ -121,6 +121,28 @@ export const UNUSED_SKILL_GROUPS = {
     "Manual-only: you have to invoke these yourself (`disable-model-invocation: true`), so agents never load them. If you didn't use them either, consider removing them.",
 } as const;
 
+/**
+ * An unused_skill roll-up's members in their two groups (agent-loadable first, then manual-only),
+ * leaving out an empty group; empty for other trip-ups. `fixable`: each member can be fixed on its own.
+ */
+export function unusedSkillGroups(
+  tripup: Pick<TripupDetail, "detector" | "fixPerMember" | "members" | "manualOnlyMembers">,
+): Array<{ label: string; heading: string; members: string[]; fixable: boolean }> {
+  if (tripup.detector !== "unused_skill" || (!tripup.fixPerMember && tripup.manualOnlyMembers.length === 0)) return [];
+  return [
+    { label: UNUSED_SKILL_GROUPS.agentLoadable, members: fixableMembers(tripup), fixable: true },
+    { label: UNUSED_SKILL_GROUPS.manualOnly, members: tripup.manualOnlyMembers, fixable: false },
+  ]
+    .filter((group) => group.members.length > 0)
+    .map((group) => ({ ...group, heading: unusedSkillGroupHeading(group.label, group.members.length) }));
+}
+
+/** A group's label with its count after the first phrase: "Manual-only (20): you have to …", "Agents can load these, but didn't (8)". */
+export function unusedSkillGroupHeading(label: string, count: number): string {
+  const colon = label.indexOf(":");
+  return colon < 0 ? `${label} (${count})` : `${label.slice(0, colon)} (${count})${label.slice(colon)}`;
+}
+
 /** Skills and docs: how often each document (and each section of it) is read, by agent. */
 export const SectionUsage = z.object({
   idx: z.number().int(),
