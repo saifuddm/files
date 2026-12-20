@@ -1,0 +1,22 @@
+{
+  "name": "@tripup/cli",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "tripup": "./dist/tripup.mjs"
+  },
+  "scripts": {
+    "build": "node scripts/build.ts",
+    "tripup": "node src/main.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "@tripup/contracts": "workspace:*",
+    "@tripup/core": "workspace:*",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  }
+}

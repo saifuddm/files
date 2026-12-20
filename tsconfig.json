@@ -18,5 +18,5 @@
     "noUnusedParameters": true,
     "exactOptionalPropertyTypes": false
   },
-  "include": ["packages/*/src/**/*.ts", "packages/*/test/**/*.ts", "packages/*/scripts/**/*.ts", "vitest.config.ts"]
+  "include": ["packages/*/src/**/*.ts", "packages/*/test/**/*.ts", "packages/*/scripts/**/*.ts", "apps/cli/src/**/*.ts", "apps/cli/test/**/*.ts", "apps/cli/scripts/**/*.ts", "vitest.config.ts"]
 }
