@@ -90,7 +90,7 @@ export const TripupDetail = Tripup.extend({
   evidence: z.array(EvidenceItem),
   /** repeated_correction: catalog documents the sessions loaded that already state the rule. */
   ruleLoadedIn: z.array(z.object({ documentId: z.number().int(), path: z.string(), line: z.number().int(), text: z.string() })),
-  /** unused_skill plugin roll-ups: the plugin's skills that had no touch. */
+  /** unused_skill plugin roll-ups: the plugin's skills that had no touch; missing_file: the missing paths. */
   members: z.array(z.string()),
 });
 export type TripupDetail = z.infer<typeof TripupDetail>;

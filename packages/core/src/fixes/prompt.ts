@@ -27,8 +27,15 @@ export interface PromptDocument {
   content: string;
 }
 
-/** The writable documents a fix for this trip-up is most likely to change, current content first. */
-export function promptDocuments(db: Db, tripup: TripupDetail): PromptDocument[] {
+export interface PromptContext {
+  /** The writable documents a fix is most likely to change, with their current content. */
+  documents: PromptDocument[];
+  /** For missing_file: every file the skill has, so a stale reference can be pointed at the right one. */
+  skillFiles: string[];
+}
+
+/** What the fix prompt shows besides the trip-up: documents a fix would most likely change, and the skill's files. */
+export function promptContext(db: Db, tripup: TripupDetail): PromptContext {
   const paths: string[] = [];
   const add = (path: string | null | undefined) => {
     if (path && !paths.includes(path)) paths.push(path);
@@ -37,11 +44,17 @@ export function promptDocuments(db: Db, tripup: TripupDetail): PromptDocument[] 
     add(tripup.document.path);
     if (tripup.document.skillName && basename(tripup.document.path) !== "SKILL.md") add(skillMdOf(db, tripup.document.id));
   }
+  const skillFiles: string[] = [];
   if (tripup.detector === "missing_file") {
-    // Files of the skill that mention the missing file's name: where the stale reference lives.
-    const name = basename(tripup.subject);
-    for (const row of db.prepare("SELECT path FROM documents WHERE skill_dir = (SELECT skill_dir FROM documents WHERE id = ?) AND gone_at IS NULL AND read_only = 0").all(tripup.document?.id ?? -1) as Array<{ path: string }>) {
-      if ((readTextOrNull(row.path) ?? "").includes(name)) add(row.path);
+    // The missing paths are the members; files of the skill that mention one by name hold the stale reference.
+    const names = tripup.members.map((member) => basename(member));
+    const rows = db
+      .prepare("SELECT path FROM documents WHERE skill_dir = (SELECT skill_dir FROM documents WHERE id = ?) AND gone_at IS NULL AND read_only = 0 ORDER BY path")
+      .all(tripup.document?.id ?? -1) as Array<{ path: string }>;
+    for (const row of rows) {
+      skillFiles.push(row.path);
+      const text = readTextOrNull(row.path) ?? "";
+      if (names.some((name) => text.includes(name))) add(row.path);
     }
   }
   for (const loaded of tripup.ruleLoadedIn) add(loaded.path);
@@ -61,7 +74,7 @@ export function promptDocuments(db: Db, tripup: TripupDetail): PromptDocument[] 
     total += trimmed.length;
     out.push({ path, content: trimmed });
   }
-  return out;
+  return { documents: out, skillFiles };
 }
 
 function skillMdOf(db: Db, documentId: number): string | null {
@@ -69,7 +82,7 @@ function skillMdOf(db: Db, documentId: number): string | null {
   return row?.skill_dir ? join(row.skill_dir, "SKILL.md") : null;
 }
 
-export function fixPrompt(tripup: TripupDetail, documents: PromptDocument[], previous: { kind: FixKind; summary: string | null } | null): string {
+export function fixPrompt(tripup: TripupDetail, { documents, skillFiles }: PromptContext, previous: { kind: FixKind; summary: string | null } | null): string {
   const evidence = tripup.evidence
     .map((item, i) => [`${i + 1}. ${item.ts} (${item.agent}) ${item.action}`, item.excerpt ? `   result: ${item.excerpt.replaceAll("\n", "\n   ")}` : null].filter(Boolean).join("\n"))
     .join("\n");
@@ -84,7 +97,7 @@ export function fixPrompt(tripup: TripupDetail, documents: PromptDocument[], pre
 Trip-up: ${tripup.title}
 Detector: ${tripup.detector}. ${tripup.explanation}
 Seen in ${tripup.sessions} sessions (${tripup.findings} findings) from ${tripup.firstSeen} to ${tripup.lastSeen}${where ? `; ${where}` : ""}.
-${tripup.members.length > 0 ? `Members: ${tripup.members.join(", ")}\n` : ""}
+${tripup.members.length > 0 ? `Members: ${tripup.members.join(", ")}\n` : ""}${skillFiles.length > 0 ? `Files the skill has now:\n${skillFiles.map((path) => `- ${path}`).join("\n")}\n` : ""}
 Evidence (newest first):
 ${evidence || "(none: a scope-level finding)"}
 ${escalation}

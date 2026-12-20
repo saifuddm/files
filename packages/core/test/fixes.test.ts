@@ -1,10 +1,11 @@
 import { existsSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import type { FixProposalOutput } from "@tripup/contracts";
+import type { FixProposalOutput, TripupDetail } from "@tripup/contracts";
 import { openDatabase } from "../src/db/open.ts";
 import { applyChanges, atomicWrite, revertChanges } from "../src/fixes/apply.ts";
 import { unifiedDiff } from "../src/fixes/diff.ts";
+import { fixPrompt, promptContext } from "../src/fixes/prompt.ts";
 import { applyEdits, normalizeProviderOutput, planChanges, sha256 } from "../src/fixes/targets.ts";
 import { tempDir, write } from "./helpers.ts";
 
@@ -147,6 +148,36 @@ describe("apply and revert", () => {
     expect(existsSync(newFile)).toBe(true);
     writeFileSync(files.ref, "edited by hand\n");
     expect(() => revertChanges(applied, backups)).toThrow(/changed since the fix was applied/);
+  });
+});
+
+describe("fix prompt", () => {
+  it("for missing_file, shows the skill files that name a missing path and lists the files the skill has", () => {
+    const { db, files, skillDir } = setup();
+    writeFileSync(files.skill, "# Demo\nSee references/limits.md for limits.\n");
+    const tripup: TripupDetail = {
+      key: "k",
+      detector: "missing_file",
+      scope: { kind: "global" },
+      subject: skillDir,
+      title: "Skill demo points at files that do not exist",
+      document: { id: 1, path: files.skill, relPath: "x", skillName: "demo", readOnly: false },
+      sessions: 1,
+      findings: 1,
+      firstSeen: "2026-12-01",
+      lastSeen: "2026-12-01",
+      agents: ["claude"],
+      applicable: true,
+      projects: [],
+      explanation: "e",
+      evidence: [],
+      ruleLoadedIn: [],
+      members: [join(skillDir, "references", "limits.md")],
+    };
+    const context = promptContext(db, tripup);
+    expect(context.documents.map((d) => d.path)).toEqual([files.skill]);
+    expect(context.skillFiles).toEqual([files.skill, files.ref]);
+    expect(fixPrompt(tripup, context, null)).toContain(`Files the skill has now:\n- ${files.skill}\n- ${files.ref}\n`);
   });
 });
 

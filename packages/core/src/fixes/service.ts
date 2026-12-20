@@ -23,7 +23,7 @@ import type { SettingsStore } from "../settings.ts";
 import { getTripup } from "../tripups/query.ts";
 import { applyChanges, checkBase, revertChanges, type AppliedFile, type WriteFile } from "./apply.ts";
 import { unifiedDiff } from "./diff.ts";
-import { fixPrompt, promptDocuments } from "./prompt.ts";
+import { fixPrompt, promptContext } from "./prompt.ts";
 import { describeTextOnly, FixRejected, isApplicableKind, normalizeProviderOutput, planChanges, type PlannedChange } from "./targets.ts";
 
 /**
@@ -222,7 +222,7 @@ export class FixService {
       if (row.tripup_key !== key || !row.kind) throw new CoreError("bad_request", `proposal ${escalateFrom} is not a generated fix for this trip-up`);
       previous = { id: row.id, kind: row.kind, summary: row.summary };
     }
-    return { tripup, previous, prompt: fixPrompt(tripup, promptDocuments(this.db, tripup), previous) };
+    return { tripup, previous, prompt: fixPrompt(tripup, promptContext(this.db, tripup), previous) };
   }
 
   private async preview(role: ProviderRole, scope: Scope, prompt: string): Promise<PromptPreview> {
