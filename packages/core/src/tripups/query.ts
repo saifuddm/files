@@ -2,6 +2,8 @@ import type { Agent, DetectorName, EvidenceItem, ProjectCount, Scope, ScopeSumma
 import type { Db } from "../db/open.ts";
 import { readTextOrNull } from "../fs.ts";
 import { ruleTokens } from "../detect/corrections.ts";
+import { UNUSED_SKILL_WINDOW_DAYS, UNUSED_SKILLS_SUBJECT, type UnusedSkillMember } from "../detect/unused-skill.ts";
+import { VERSION_SEEN_SQL } from "./versions.ts";
 
 /**
  * Trip-ups, computed from findings by query (docs/ARCHITECTURE.md, Detectors): counts, first and
@@ -18,7 +20,7 @@ const EXPLANATIONS: Record<DetectorName, string> = {
   reread_loop:
     "The agent read the same range of this document three or more times in one transcript, with no edit to it, no compaction, and no new user message in between. It is not keeping what it read.",
   unused_skill:
-    "This skill was installed for the whole window and no session in its scope loaded it, ran it, or read a file in it, although enough sessions ran there to expect it. Its description may not match how you ask for it.",
+    "These skills were installed for the whole window and no session in their scope loaded them, ran them, or read a file in them, although enough sessions ran there to expect it. Their descriptions may not match how you ask for them.",
   repeated_correction:
     "You corrected agents with the same rule in two or more sessions. The rule is not in what the agents load, or it is there and not followed.",
 };
@@ -94,6 +96,30 @@ export function getTripup(db: Db, key: string): TripupDetail | null {
     evidence: evidence(db, eventIds),
     ruleLoadedIn: tripup.detector === "repeated_correction" ? ruleLoadedIn(db, key, tripup.subject) : [],
     members,
+    fixPerMember: tripup.detector === "unused_skill" && tripup.subject === UNUSED_SKILLS_SUBJECT && tripup.applicable,
+  };
+}
+
+/**
+ * One member of a scope's unused-skill roll-up, as a trip-up of its own: the fix prompt, the
+ * proposal's subject document, and the follow-up are about that skill alone. Null when the trip-up
+ * is not fixed per member or `member` is not one of its members.
+ */
+export function tripupForMember(db: Db, tripup: TripupDetail, member: string): TripupDetail | null {
+  if (!tripup.fixPerMember) return null;
+  const row = db.prepare("SELECT data FROM findings WHERE tripup_key = ? AND data IS NOT NULL LIMIT 1").get(tripup.key) as { data: string } | undefined;
+  const data = (row ? JSON.parse(row.data) : {}) as { skills?: UnusedSkillMember[]; sessions?: number };
+  const skill = data.skills?.find((s) => s.member === member);
+  if (!skill) return null;
+  const document = documentsById(db, [skill.documentId]).get(skill.documentId) ?? null;
+  return {
+    ...tripup,
+    title: `Skill ${skill.name} unused in ${data.sessions ?? 0} sessions over ${UNUSED_SKILL_WINDOW_DAYS} days`,
+    explanation:
+      "This skill was installed for the whole window and no session in its scope loaded it, ran it, or read a file in it, although enough sessions ran there to expect it. Its description may not match how you ask for it.",
+    document,
+    members: [member],
+    fixPerMember: false,
   };
 }
 
@@ -165,14 +191,18 @@ export function evidence(db: Db, eventIds: number[]): EvidenceItem[] {
   });
 }
 
-/** Lines of documents the corrected sessions touched that already state most of the rule. */
+/**
+ * Lines of documents the corrected sessions loaded that already state most of the rule. Only direct
+ * reads and loads count, and only of the version on disk now (the text the lines come from).
+ */
 function ruleLoadedIn(db: Db, key: string, rule: string): TripupDetail["ruleLoadedIn"] {
   const tokens = ruleTokens(rule);
   if (tokens.size === 0) return [];
   const docs = db
     .prepare(
       `SELECT DISTINCT d.id, d.path FROM findings f JOIN document_touches t ON t.session_id = f.session_id
-       JOIN documents d ON d.id = t.document_id WHERE f.tripup_key = ? AND d.gone_at IS NULL`,
+       JOIN events e ON e.id = t.event_id JOIN documents d ON d.id = t.document_id
+       WHERE f.tripup_key = ? AND d.gone_at IS NULL AND t.direct = 1 AND ${VERSION_SEEN_SQL} = d.current_hash`,
     )
     .all(key) as Array<{ id: number; path: string }>;
   const found: TripupDetail["ruleLoadedIn"] = [];

@@ -77,6 +77,8 @@ export const FixProposal = z.object({
   tripupKey: z.string(),
   detector: DetectorName,
   scope: Scope,
+  /** The member of a `fixPerMember` trip-up this fix is for (an unused skill); null otherwise. */
+  member: z.string().nullable(),
   status: FixStatus,
   /** Why generation, validation, apply, or revert failed. */
   error: z.string().nullable(),
@@ -105,9 +107,11 @@ export const PromptPreview = z.object({
   scope: Scope,
   provider: ProviderId.nullable(),
   model: z.string().nullable(),
-  /** Ollama runs on this Mac; the CLIs send the prompt to their vendor. */
+  /** The model is verified to run on this Mac (a local Ollama model); the CLIs and Ollama cloud models send the prompt off it. */
   local: z.boolean(),
   prompt: z.string(),
+  /** The prompt's shape (template version); pass it with `provider` when acknowledging. */
+  shape: z.string(),
   /** The user acknowledged sending prompts for this role and scope to this provider. */
   acknowledged: z.boolean(),
 });

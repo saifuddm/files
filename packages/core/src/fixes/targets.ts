@@ -3,14 +3,15 @@ import { existsSync, readFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, normalize, relative } from "node:path";
 import { APPLICABLE_FIX_KINDS, type FixChange, type FixProposalOutput, type FixProviderOutput, type Scope } from "@tripup/contracts";
 import type { Db } from "../db/open.ts";
-import { readTextOrNull, realpathOrNull } from "../fs.ts";
+import { realpathOrNull } from "../fs.ts";
 
 /**
  * Fix targets (docs/ARCHITECTURE.md, Fixes): which files a proposal may change and what each change
  * does to them. Existing targets must be writable catalog documents in the trip-up's scope, checked
  * after realpath; new files must land inside a user-authored skill directory in that scope; every
  * `oldText` must occur exactly once. Read-only documents (plugin caches, synced skills) are never
- * targets.
+ * targets. File content is bytes: hashes are of the bytes on disk, and edits apply only to files
+ * that are valid UTF-8, re-encoded without loss (a BOM is kept).
  */
 
 export class FixRejected extends Error {
@@ -24,14 +25,33 @@ export interface PlannedChange {
   /** Realpath of the target (for new files: the resolved path to create). */
   path: string;
   newFile: boolean;
-  /** Content now; null for a new file. */
-  before: string | null;
-  after: string;
+  /** Bytes now; null for a new file. */
+  before: Buffer | null;
+  after: Buffer;
   /** sha256 of `before`; null for a new file. */
   baseHash: string | null;
 }
 
-export const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
+export const sha256 = (data: string | Uint8Array) => createHash("sha256").update(data).digest("hex");
+
+/** A file's bytes as text, or FixRejected when they are not valid UTF-8 (an edit would corrupt them). */
+export function decodeUtf8(path: string, bytes: Uint8Array): string {
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    throw new FixRejected(`${path}: not valid UTF-8 text; Tripup only edits text files`);
+  }
+}
+
+/** The file's bytes, or null when it does not exist. Other read errors throw. */
+export function readBytesOrNull(path: string): Buffer | null {
+  try {
+    return readFileSync(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+}
 
 /** The provider's shape (`edits` and a nullable `newContent` on every change) as the validated one. */
 export function normalizeProviderOutput(output: FixProviderOutput): FixProposalOutput {
@@ -123,15 +143,16 @@ export function planChanges(db: Db, scope: Scope, output: FixProposalOutput): Pl
       const doc = byPath.get(real);
       if (!doc) throw new FixRejected(`${change.path}: not a catalog document in this trip-up's scope`);
       if (doc.readOnly) throw new FixRejected(`${change.path}: read-only (plugin cache or synced skill); it is never changed`);
-      const before = readFileSync(real, "utf8");
-      planned = { path: real, newFile: false, before, after: applyEdits(change.path, before, change.edits), baseHash: sha256(before) };
+      const before = readFileSync(real);
+      const after = Buffer.from(applyEdits(change.path, decodeUtf8(change.path, before), change.edits), "utf8");
+      planned = { path: real, newFile: false, before, after, baseHash: sha256(before) };
     } else {
       if (real) throw new FixRejected(`${change.path}: already exists; change existing files with edits`);
       const target = resolveNewPath(requested);
       if (!target || !skillDirs.some((dir) => inside(target, dir))) {
         throw new FixRejected(`${change.path}: new files may only be created inside a user-authored skill directory in this scope`);
       }
-      planned = { path: target, newFile: true, before: null, after: change.newContent, baseHash: null };
+      planned = { path: target, newFile: true, before: null, after: Buffer.from(change.newContent, "utf8"), baseHash: null };
     }
     if (seen.has(planned.path)) throw new FixRejected(`${change.path}: changed twice in one proposal`);
     seen.add(planned.path);
@@ -143,9 +164,15 @@ export function planChanges(db: Db, scope: Scope, output: FixProposalOutput): Pl
 export function describeTextOnly(output: FixProposalOutput): PlannedChange[] {
   return output.changes.map((change) => {
     const path = normalize(change.path);
-    const before = readTextOrNull(path);
-    const after = "newContent" in change ? change.newContent : before === null ? change.edits.map((e) => e.newText).join("\n") : safeEdits(path, before, change.edits);
-    return { path, newFile: before === null, before, after, baseHash: before === null ? null : sha256(before) };
+    let before: Buffer | null = null;
+    try {
+      before = readBytesOrNull(path);
+    } catch {
+      before = null;
+    }
+    const text = before === null ? null : before.toString("utf8");
+    const after = "newContent" in change ? change.newContent : text === null ? change.edits.map((e) => e.newText).join("\n") : safeEdits(path, text, change.edits);
+    return { path, newFile: before === null, before, after: Buffer.from(after, "utf8"), baseHash: before === null ? null : sha256(before) };
   });
 }
 

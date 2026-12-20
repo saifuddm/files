@@ -14,7 +14,7 @@ export const ProviderStatus = z.object({
   /** Signed in to its account (always true for a running Ollama). */
   signedIn: z.boolean(),
   version: z.string().nullable(),
-  /** Runs on this Mac: prompts never leave it. */
+  /** Can run on this Mac (Ollama); whether a model does is ModelInfo.local. */
   local: z.boolean(),
   /** Why it is unavailable, when it is. */
   detail: z.string().nullable(),
@@ -25,5 +25,7 @@ export const ModelInfo = z.object({
   id: z.string(),
   label: z.string(),
   isDefault: z.boolean(),
+  /** Verified to run on this Mac, so prompts never leave it (an Ollama model that is not a cloud model). */
+  local: z.boolean(),
 });
 export type ModelInfo = z.infer<typeof ModelInfo>;

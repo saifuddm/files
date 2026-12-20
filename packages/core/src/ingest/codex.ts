@@ -41,7 +41,7 @@ type Json = Record<string, unknown>;
 
 export const codexAdapter: LineAdapter<CodexState> = {
   agent: "codex",
-  parserVersion: 3,
+  parserVersion: 4,
 
   initialState(path) {
     return {
@@ -354,10 +354,18 @@ function stringEnd(js: string, start: number): number {
   return -1;
 }
 
-/** The property's literal string value; undefined when the property is absent, null when it is not one literal. */
+/**
+ * The property's literal string value; undefined when the property is absent, null when it is not
+ * one literal. Shorthand (`{ cmd, workdir }`) and spread (`{ ...opts }`) properties are present but
+ * dynamic: null.
+ */
 function propertyLiteral(object: string, key: string): string | null | undefined {
   const match = new RegExp(`(?:^|[{,\\s])["']?${key}["']?\\s*:\\s*`).exec(object);
-  if (!match) return undefined;
+  if (!match) {
+    const shorthand = new RegExp(`[{,]\\s*${key}\\s*[,}]`).test(object);
+    const spread = /[{,]\s*\.\.\./.test(object);
+    return shorthand || spread ? null : undefined;
+  }
   const start = match.index + match[0].length;
   const quote = object[start];
   if (quote !== '"' && quote !== "'" && quote !== "`") return null;

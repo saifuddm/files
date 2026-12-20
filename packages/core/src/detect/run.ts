@@ -11,6 +11,7 @@ import {
   clusterCorrections,
   correctionCandidates,
   correctionsFromOutput,
+  type CorrectionCluster,
   type StoredCorrection,
 } from "./corrections.ts";
 import { DETECTOR_VERSIONS, detectSession, SESSION_DETECTORS, tripupKey, type DetectEnv, type DetectEvent, type FindingDraft } from "./detectors.ts";
@@ -60,11 +61,12 @@ export class Detection {
     this.classifyPerPass = options.classifyPerPass ?? CLASSIFY_PER_PASS;
   }
 
-  async run(): Promise<DetectionStats> {
+  /** `signal` aborts classification between and during provider calls (the core is stopping). */
+  async run(signal?: AbortSignal): Promise<DetectionStats> {
     const index = CatalogIndex.load(this.db);
     const sessionsDetected = this.detectSessions(index);
     this.detectUnusedSkills(index);
-    const classified = await this.classify();
+    const classified = await this.classify(signal);
     return { sessionsDetected, ...classified };
   }
 
@@ -89,7 +91,7 @@ export class Detection {
       )
       .all(this.idleBefore()) as Array<{ id: number; agent: Agent; project_id: number | null; root: string | null; last_event_at: string }>;
     const deleteTouches = this.db.prepare("DELETE FROM document_touches WHERE session_id = ?");
-    const insertTouch = this.db.prepare("INSERT OR IGNORE INTO document_touches (session_id, event_id, document_id) VALUES (?, ?, ?)");
+    const insertTouch = this.db.prepare("INSERT OR IGNORE INTO document_touches (session_id, event_id, document_id, direct) VALUES (?, ?, ?, ?)");
     const deleteFindings = this.db.prepare(`DELETE FROM findings WHERE session_id = ? AND detector IN (${SESSION_DETECTORS.map((d) => `'${d}'`).join(", ")})`);
     const markDetected = this.markDetected();
     const insertFinding = this.insertFinding();
@@ -102,7 +104,7 @@ export class Detection {
       transaction(this.db, () => {
         for (const { session, result } of batch) {
           deleteTouches.run(session.id);
-          for (const touch of result.touches) insertTouch.run(session.id, touch.eventId, touch.documentId);
+          for (const touch of result.touches) insertTouch.run(session.id, touch.eventId, touch.documentId, touch.direct ? 1 : 0);
           deleteFindings.run(session.id);
           for (const finding of result.findings) insertFinding(finding);
           for (const detector of SESSION_DETECTORS) markDetected.run(session.id, detector, DETECTOR_VERSIONS[detector], session.last_event_at, now, null, null);
@@ -140,34 +142,25 @@ export class Detection {
   }
 
   /** repeated_correction: classify a bounded batch of candidate sessions, then re-cluster their scopes. */
-  private async classify(): Promise<Omit<DetectionStats, "sessionsDetected">> {
+  private async classify(signal?: AbortSignal): Promise<Omit<DetectionStats, "sessionsDetected">> {
     const stats = { sessionsClassified: 0, classificationsFailed: 0 };
-    if (this.classifyPerPass === 0) return stats;
+    if (this.classifyPerPass === 0 || signal?.aborted) return stats;
     const choice = await this.settings.resolve("detect");
     if (!choice) return stats;
     const version = DETECTOR_VERSIONS.repeated_correction;
-    const pending = this.db
-      .prepare(
-        `SELECT s.id, s.project_id, s.last_event_at FROM sessions s
-         LEFT JOIN session_detections d ON d.session_id = s.id AND d.detector = 'repeated_correction'
-         WHERE s.project_status = 'resolved' AND s.last_event_at <= ?
-           AND EXISTS (SELECT 1 FROM events e WHERE e.session_id = s.id AND e.kind = 'user_message')
-           AND (d.session_id IS NULL OR d.version != ? OR d.last_event_at IS NOT s.last_event_at OR (d.error IS NOT NULL AND d.detected_at < ?))
-         ORDER BY s.last_event_at DESC`,
-      )
-      .all(this.idleBefore(), version, new Date(this.now() - CLASSIFY_RETRY_MS).toISOString()) as Array<{ id: number; project_id: number; last_event_at: string }>;
+    const pending = classificationSessions(this.db, { now: this.now(), pendingOnly: true });
     const markDetected = this.markDetected();
     const touchedScopes = new Set<number>();
     // Prompts leave this Mac only for scopes whose prompt the user has seen and acknowledged.
     const acknowledged = new Map<number, boolean>();
     const mayClassify = (projectId: number) => {
-      if (choice.provider.local) return true;
+      if (choice.local) return true;
       let ok = acknowledged.get(projectId);
       if (ok === undefined) acknowledged.set(projectId, (ok = isAcknowledged(this.db, "detect", scopeKey({ kind: "project", projectId }), choice.provider.id)));
       return ok;
     };
     for (const session of pending) {
-      if (stats.sessionsClassified + stats.classificationsFailed >= this.classifyPerPass) break;
+      if (signal?.aborted || stats.sessionsClassified + stats.classificationsFailed >= this.classifyPerPass) break;
       if (!mayClassify(session.project_id)) continue;
       const candidates = correctionCandidates(this.loadEvents(session.id));
       const now = () => new Date(this.now()).toISOString();
@@ -186,6 +179,7 @@ export class Detection {
           model: choice.model,
           effort: "low",
           role: "detect",
+          ...(signal ? { signal } : {}),
         });
         const corrections = correctionsFromOutput(value, candidates);
         transaction(this.db, () => {
@@ -197,6 +191,7 @@ export class Detection {
         stats.sessionsClassified++;
         touchedScopes.add(session.project_id);
       } catch (error) {
+        if (signal?.aborted) break; // cancelled, not failed: classified again next run
         const raw = error instanceof ProviderError ? error.raw : null;
         markDetected.run(session.id, "repeated_correction", version, session.last_event_at, now(), (error as Error).message.slice(0, 1000), raw?.slice(0, 20_000) ?? null);
         stats.classificationsFailed++;
@@ -216,9 +211,14 @@ export class Detection {
       )
       .all(projectId) as Array<{ session_id: number; event_id: number; ts: string; rule: string }>;
     const stored: StoredCorrection[] = corrections.map((row) => ({ sessionId: row.session_id, scopeProjectId: projectId, eventId: row.event_id, ts: row.ts, rule: row.rule }));
-    const findings = clusterCorrections(stored);
+    const existing = (this.db.prepare("SELECT id, rule, negated FROM correction_clusters WHERE project_id = ? ORDER BY id").all(projectId) as Array<{ id: number; rule: string; negated: number }>).map(
+      (row): CorrectionCluster => ({ id: row.id, rule: row.rule, negated: row.negated === 1 }),
+    );
+    const { findings, created } = clusterCorrections(stored, existing);
     const insertFinding = this.insertFinding();
     transaction(this.db, () => {
+      const insertCluster = this.db.prepare("INSERT INTO correction_clusters (project_id, rule, negated) VALUES (?, ?, ?)");
+      for (const cluster of created) insertCluster.run(projectId, cluster.rule, cluster.negated ? 1 : 0);
       this.db.prepare("DELETE FROM findings WHERE detector = 'repeated_correction' AND scope_project_id = ?").run(projectId);
       for (const finding of findings) insertFinding(finding);
     });
@@ -280,20 +280,45 @@ export function loadSessionEvents(db: Db, sessionId: number): Array<DetectEvent 
 }
 
 /**
- * The classification prompt for the newest idle session in a project that has candidate messages,
- * shown before the first send; null when the project has none yet.
+ * The sessions repeated_correction classifies, newest first: resolved, idle 30 minutes, with typed
+ * user messages, and (`pendingOnly`) whose classification is missing, stale, or failed long enough
+ * ago to retry. The classifier and the prompt preview both select through here.
+ */
+export function classificationSessions(
+  db: Db,
+  options: { now: number; pendingOnly: boolean; projectId?: number },
+): Array<{ id: number; project_id: number; last_event_at: string }> {
+  const params: Array<string | number> = [new Date(options.now - IDLE_MS).toISOString()];
+  let pending = "";
+  if (options.pendingOnly) {
+    pending = "AND (d.session_id IS NULL OR d.version != ? OR d.last_event_at IS NOT s.last_event_at OR (d.error IS NOT NULL AND d.detected_at < ?))";
+    params.push(DETECTOR_VERSIONS.repeated_correction, new Date(options.now - CLASSIFY_RETRY_MS).toISOString());
+  }
+  if (options.projectId !== undefined) params.push(options.projectId);
+  return db
+    .prepare(
+      `SELECT s.id, s.project_id, s.last_event_at FROM sessions s
+       LEFT JOIN session_detections d ON d.session_id = s.id AND d.detector = 'repeated_correction'
+       WHERE s.project_status = 'resolved' AND s.last_event_at <= ?
+         AND EXISTS (SELECT 1 FROM events e WHERE e.session_id = s.id AND e.kind = 'user_message')
+         ${pending} ${options.projectId === undefined ? "" : "AND s.project_id = ?"}
+       ORDER BY s.last_event_at DESC`,
+    )
+    .all(...params) as Array<{ id: number; project_id: number; last_event_at: string }>;
+}
+
+/**
+ * The classification prompt shown before the first send for a project: the next session the
+ * classifier would send (selected by `classificationSessions`, like the classifier), or, when every
+ * session is classified, the newest one with candidate messages as an example of the same shape.
+ * Null when the project has none.
  */
 export function detectPromptSample(db: Db, projectId: number, now = Date.now()): string | null {
-  const sessions = db
-    .prepare(
-      `SELECT s.id FROM sessions s WHERE s.project_id = ? AND s.last_event_at <= ?
-         AND EXISTS (SELECT 1 FROM events e WHERE e.session_id = s.id AND e.kind = 'user_message')
-       ORDER BY s.last_event_at DESC LIMIT 50`,
-    )
-    .all(projectId, new Date(now - IDLE_MS).toISOString()) as Array<{ id: number }>;
-  for (const session of sessions) {
-    const candidates = correctionCandidates(loadSessionEvents(db, session.id));
-    if (candidates.length > 0) return classifyPrompt(candidates);
+  for (const pendingOnly of [true, false]) {
+    for (const session of classificationSessions(db, { now, pendingOnly, projectId })) {
+      const candidates = correctionCandidates(loadSessionEvents(db, session.id));
+      if (candidates.length > 0) return classifyPrompt(candidates);
+    }
   }
   return null;
 }

@@ -9,6 +9,8 @@ export interface GenerateRequest {
   effort: Effort;
   role: ProviderRole;
   timeoutMs: number;
+  /** Aborting cancels the call (the core is stopping): the CLI's process group is killed. */
+  signal?: AbortSignal;
 }
 
 export interface GenerateReply {
@@ -20,8 +22,10 @@ export interface GenerateReply {
 
 export interface Provider {
   id: ProviderId;
-  /** Prompts stay on this Mac. */
+  /** The provider can run on this Mac; whether a given model does is `isLocalModel`. */
   local: boolean;
+  /** Prompts to this model stay on this Mac (verified, not assumed). */
+  isLocalModel(model: string): Promise<boolean>;
   status(): Promise<ProviderStatus>;
   models(): Promise<ModelInfo[]>;
   /** The model a role uses when settings name none. */

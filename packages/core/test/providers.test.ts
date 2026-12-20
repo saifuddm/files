@@ -8,7 +8,9 @@ import { codexExecArgs, codexMcpOffArgs, codexProvider } from "../src/providers/
 import { createProviders, generateJson, OLLAMA_URL, ProviderError } from "../src/providers/index.ts";
 import { ollamaProvider, ollamaRequestBody } from "../src/providers/ollama.ts";
 import { runProcess } from "../src/providers/process.ts";
-import { fakeProvider, tempDir, write } from "./helpers.ts";
+import { openDatabase } from "../src/db/open.ts";
+import { SettingsStore } from "../src/settings.ts";
+import { fakeProvider, fakeProviders, tempDir, write } from "./helpers.ts";
 
 const schema = { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"], additionalProperties: false };
 
@@ -124,8 +126,8 @@ esac`;
     const home = tempDir();
     write(join(home, ".codex", "models_cache.json"), JSON.stringify({ models: [{ slug: "b", priority: 2 }, { slug: "a", display_name: "A", priority: 1 }, { slug: "h", visibility: "hide" }] }));
     expect(await codexProvider({ home, runDir: home, ollamaUrl: OLLAMA_URL }).models()).toEqual([
-      { id: "a", label: "A", isDefault: true },
-      { id: "b", label: "b", isDefault: false },
+      { id: "a", label: "A", isDefault: true, local: false },
+      { id: "b", label: "b", isDefault: false, local: false },
     ]);
   });
 });
@@ -151,6 +153,37 @@ describe("ollama", () => {
     }) as unknown as typeof fetch);
     expect(await down.status()).toMatchObject({ installed: false, local: true });
   });
+
+  it("treats only downloaded models without a remote as local, and picks only those by default", async () => {
+    const tags = {
+      models: [
+        { name: "gpt-oss:120b-cloud", size: 384, remote_model: "gpt-oss:120b", remote_host: "https://ollama.com:443" },
+        { name: "qwen3-coder:480b-cloud", size: 382 },
+        { name: "remote-ish:latest", size: 5_000_000_000, remote_host: "https://example.com" },
+        { name: "llama3.2:latest", size: 2_019_393_189 },
+      ],
+    };
+    const fetchImpl = (async (url: URL) => new Response(JSON.stringify(String(url).endsWith("/api/tags") ? tags : { version: "0.12.0" }))) as unknown as typeof fetch;
+    const ollama = ollamaProvider({ home: "/", runDir: "/", ollamaUrl: OLLAMA_URL }, fetchImpl);
+    expect((await ollama.models()).map((m) => [m.id, m.local, m.isDefault])).toEqual([
+      ["gpt-oss:120b-cloud", false, false],
+      ["qwen3-coder:480b-cloud", false, false],
+      ["remote-ish:latest", false, false],
+      ["llama3.2:latest", true, true],
+    ]);
+    expect(await ollama.defaultModel("detect")).toBe("llama3.2:latest");
+    expect(await ollama.isLocalModel("gpt-oss:120b-cloud")).toBe(false);
+    expect(await ollama.isLocalModel("llama3.2")).toBe(true);
+    expect(await ollama.isLocalModel("not-pulled")).toBe(false);
+
+    // Only cloud models: no automatic detect provider; choosing one explicitly needs an acknowledgement.
+    const cloudOnly = ollamaProvider({ home: "/", runDir: "/", ollamaUrl: OLLAMA_URL }, (async (url: URL) =>
+      new Response(JSON.stringify(String(url).endsWith("/api/tags") ? { models: tags.models.slice(0, 2) } : { version: "0.12.0" }))) as unknown as typeof fetch);
+    const settings = new SettingsStore(openDatabase(join(tempDir(), "t.db")), fakeProviders({ ollama: cloudOnly }));
+    expect(await settings.resolve("detect")).toBeNull();
+    await settings.set({ detect: { provider: "ollama", model: "gpt-oss:120b-cloud" } });
+    expect(await settings.resolve("detect")).toMatchObject({ model: "gpt-oss:120b-cloud", local: false });
+  });
 });
 
 describe("generateJson", () => {
@@ -172,6 +205,26 @@ describe("generateJson", () => {
 });
 
 describe("runProcess", () => {
+  it("decodes output as a UTF-8 stream, so a character split across chunks stays whole", async () => {
+    const script = "process.stdout.write(Buffer.from([0xe2])); setTimeout(() => process.stdout.write(Buffer.from([0x82, 0xac, 0x0a])), 50);";
+    const result = await runProcess(process.execPath, ["-e", script], { cwd: tempDir(), timeoutMs: 10_000 });
+    expect(result.stdout).toBe("€\n");
+  });
+
+  it("kills the process group when its signal aborts", async () => {
+    const dir = tempDir();
+    const controller = new AbortController();
+    const started = Date.now();
+    const running = runProcess("/bin/sh", ["-c", `sleep 30 & echo $! > "${dir}/child"; wait`], { cwd: dir, timeoutMs: 60_000, signal: controller.signal });
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    controller.abort();
+    expect(await running).toMatchObject({ cancelled: true, timedOut: false, exitCode: null });
+    expect(Date.now() - started).toBeLessThan(5000);
+    const child = Number(readFileSync(join(dir, "child"), "utf8"));
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(() => process.kill(child, 0)).toThrow();
+  });
+
   it("kills the whole process group on timeout", async () => {
     const dir = tempDir();
     const started = Date.now();

@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { API, CoreEvent, envelope, EVENTS_PATH, type ApiName, type ErrorCode } from "./api.ts";
-import type { ProviderRole } from "./providers.ts";
+import type { ProviderId, ProviderRole } from "./providers.ts";
 import type { SettingsPatch } from "./settings.ts";
 
 /**
@@ -63,7 +63,11 @@ export function createApiClient(options: ApiClientOptions) {
     return parsed.data.data as Response<N>;
   }
 
-  /** Follows `/v1/events` until `signal` aborts; resolves when the stream ends. */
+  /**
+   * Follows `/v1/events` until `signal` aborts; resolves when the stream ends. The stream is read with
+   * fetch and the Authorization header (the core accepts no `?token=`), so it works in the browser
+   * where `EventSource` cannot send headers.
+   */
   async function events(onEvent: (event: CoreEvent) => void, signal?: AbortSignal): Promise<void> {
     const response = await doFetch(new URL(EVENTS_PATH, options.baseUrl), { headers, signal: signal ?? null });
     if (!response.ok || !response.body) throw new ApiError("core_unavailable", `event stream failed (HTTP ${response.status})`, response.status);
@@ -99,10 +103,16 @@ export function createApiClient(options: ApiClientOptions) {
     tripups: (scope?: string) => call("tripups", { query: { scope } }),
     tripup: (key: string) => call("tripup", { params: { key } }),
     usage: (scope?: string) => call("usage", { query: { scope } }),
-    fixPrompt: (key: string, escalateFrom?: number) => call("fixPrompt", { params: { key }, query: { escalateFrom } }),
+    fixPrompt: (key: string, escalateFrom?: number, member?: string) => call("fixPrompt", { params: { key }, query: { escalateFrom, member } }),
     detectPrompt: (scope: string) => call("detectPrompt", { query: { scope } }),
-    acknowledge: (role: ProviderRole, scope: string) => call("acknowledge", { body: { role, scope } }),
-    generateFix: (key: string, escalateFrom?: number) => call("generateFix", { params: { key }, body: { escalateFrom: escalateFrom ?? null } }),
+    /**
+     * Acknowledges the prompt last shown for this role and scope. Pass the preview (or its provider
+     * and shape) so the core refuses if the provider or prompt changed since it was shown.
+     */
+    acknowledge: (role: ProviderRole, scope: string, seen?: { provider: ProviderId | null; shape: string }) =>
+      call("acknowledge", { body: { role, scope, ...(seen ? { provider: seen.provider, shape: seen.shape } : {}) } }),
+    generateFix: (key: string, escalateFrom?: number, member?: string) =>
+      call("generateFix", { params: { key }, body: { escalateFrom: escalateFrom ?? null, ...(member === undefined ? {} : { member }) } }),
     fixes: (tripup?: string) => call("fixes", { query: { tripup } }),
     fix: (id: number) => call("fix", { params: { id } }),
     applyFix: (id: number) => call("applyFix", { params: { id } }),

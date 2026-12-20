@@ -90,8 +90,14 @@ export const TripupDetail = Tripup.extend({
   evidence: z.array(EvidenceItem),
   /** repeated_correction: catalog documents the sessions loaded that already state the rule. */
   ruleLoadedIn: z.array(z.object({ documentId: z.number().int(), path: z.string(), line: z.number().int(), text: z.string() })),
-  /** unused_skill plugin roll-ups: the plugin's skills that had no touch; missing_file: the missing paths. */
+  /**
+   * unused_skill roll-ups: the skills with no touch (for a scope's own skills, each skill's directory:
+   * absolute for global skills, relative to the project root for project skills; for plugin roll-ups,
+   * skill names); missing_file: the missing paths.
+   */
   members: z.array(z.string()),
+  /** Each member is fixed on its own: pass `member` to fix-prompt and fix generation (unused_skill roll-ups of writable skills). */
+  fixPerMember: z.boolean(),
 });
 export type TripupDetail = z.infer<typeof TripupDetail>;
 

@@ -70,6 +70,9 @@ function describeAction(event: DetectEvent): string | null {
   }
 }
 
+/** Bump when classifyPrompt changes what it sends: acknowledgements cover one shape. */
+export const CLASSIFY_PROMPT_SHAPE = "detect/1";
+
 /** The prompt for one session's classification. Message IDs are positions, mapped back to keys. */
 export function classifyPrompt(candidates: CandidateMessage[]): string {
   const messages = candidates
@@ -124,6 +127,14 @@ function overlap(a: Set<string>, b: Set<string>): number {
   return shared / (a.size + b.size - shared);
 }
 
+/**
+ * A rule that forbids ("Don't use npm") rather than prescribes ("Use npm"). The stopwords drop the
+ * negation from the tokens, so polarity is kept separately: opposite rules never share a cluster.
+ */
+export function isNegatedRule(rule: string): boolean {
+  return /^\s*(?:please\s+)?(?:don'?t|do not|never|avoid|stop|no longer|not)\b/i.test(rule);
+}
+
 export interface StoredCorrection {
   sessionId: number;
   scopeProjectId: number;
@@ -132,24 +143,43 @@ export interface StoredCorrection {
   rule: string;
 }
 
+/** A cluster of a project's corrections; stored, so a cluster keeps its founding rule (the subject) for good. */
+export interface CorrectionCluster {
+  /** null for a cluster founded by this clustering, not yet stored. */
+  id: number | null;
+  rule: string;
+  negated: boolean;
+}
+
 /**
- * Clusters a scope's corrections (oldest first, each joining the first cluster whose founding rule
- * it overlaps) and returns one finding per session for clusters seen in 2+ sessions. The founding
- * (oldest) rule is the subject, so a trip-up keeps its key as later corrections join.
+ * Clusters a scope's corrections and returns one finding per session for clusters seen in 2+
+ * sessions. Corrections join, oldest first, the first cluster (stored ones first, in order) of the
+ * same polarity whose founding rule has the same normalized tokens or overlaps it; a correction that
+ * joins none founds a new cluster (returned in `created`, to be stored). The founding rule is the
+ * subject, so a trip-up keeps its key whatever order sessions are classified in.
  */
-export function clusterCorrections(corrections: StoredCorrection[]): FindingDraft[] {
-  const clusters: Array<{ rule: string; tokens: Set<string>; normalized: string; members: StoredCorrection[] }> = [];
+export function clusterCorrections(corrections: StoredCorrection[], existing: CorrectionCluster[] = []): { findings: FindingDraft[]; created: CorrectionCluster[] } {
+  const clusters = existing.map((cluster) => {
+    const tokens = ruleTokens(cluster.rule);
+    return { cluster, tokens, normalized: [...tokens].sort().join(" "), members: [] as StoredCorrection[] };
+  });
+  const created: CorrectionCluster[] = [];
   for (const correction of [...corrections].sort((a, b) => a.ts.localeCompare(b.ts) || a.eventId - b.eventId)) {
     const tokens = ruleTokens(correction.rule);
     const normalized = [...tokens].sort().join(" ");
-    const cluster = clusters.find((c) => c.normalized === normalized || overlap(c.tokens, tokens) >= CLUSTER_OVERLAP);
-    if (cluster) cluster.members.push(correction);
-    else clusters.push({ rule: correction.rule, tokens, normalized, members: [correction] });
+    const negated = isNegatedRule(correction.rule);
+    const found = clusters.find((c) => c.cluster.negated === negated && (c.normalized === normalized || overlap(c.tokens, tokens) >= CLUSTER_OVERLAP));
+    if (found) found.members.push(correction);
+    else {
+      const cluster = { id: null, rule: correction.rule, negated };
+      created.push(cluster);
+      clusters.push({ cluster, tokens, normalized, members: [correction] });
+    }
   }
   const findings: FindingDraft[] = [];
-  for (const cluster of clusters) {
+  for (const { cluster, members: all } of clusters) {
     const bySession = new Map<number, StoredCorrection[]>();
-    for (const member of cluster.members) bySession.set(member.sessionId, [...(bySession.get(member.sessionId) ?? []), member]);
+    for (const member of all) bySession.set(member.sessionId, [...(bySession.get(member.sessionId) ?? []), member]);
     if (bySession.size < MIN_CLUSTER_SESSIONS) continue;
     for (const [sessionId, members] of bySession) {
       findings.push({
@@ -167,5 +197,5 @@ export function clusterCorrections(corrections: StoredCorrection[]): FindingDraf
       });
     }
   }
-  return findings;
+  return { findings, created };
 }

@@ -5,8 +5,8 @@ import type { Provider, Providers } from "./providers/index.ts";
 
 /**
  * Settings persisted in SQLite (`settings(key, value)`), one row per top-level key, read over
- * defaults (docs/ARCHITECTURE.md, Providers): `detect` uses Ollama when it is running, else none;
- * `fix` uses the first signed-in CLI.
+ * defaults (docs/ARCHITECTURE.md, Providers): `detect` uses Ollama when it is running and has a
+ * verified local model, else none; `fix` uses the first signed-in CLI.
  */
 
 const STATUS_TTL_MS = 60_000;
@@ -14,6 +14,8 @@ const STATUS_TTL_MS = 60_000;
 export interface ResolvedChoice {
   provider: Provider;
   model: string;
+  /** This provider and model run on this Mac (verified), so prompts need no acknowledgement. */
+  local: boolean;
 }
 
 export class SettingsStore {
@@ -82,7 +84,8 @@ export class SettingsStore {
     if (!choice.provider) return null;
     const provider = this.providers[choice.provider];
     const model = choice.model ?? (await provider.defaultModel(role));
-    return model ? { provider, model } : null;
+    if (!model) return null;
+    return { provider, model, local: provider.local && (await provider.isLocalModel(model)) };
   }
 
   private async defaultChoice(role: ProviderRole): Promise<ProviderChoice> {
@@ -90,7 +93,8 @@ export class SettingsStore {
       const status = await this.providerStatus(id);
       return status.installed && status.signedIn;
     };
-    if (role === "detect") return { provider: (await ready("ollama")) ? "ollama" : null, model: null };
+    // Classification starts on its own only with a model verified to run on this Mac.
+    if (role === "detect") return { provider: (await ready("ollama")) && (await this.providers.ollama.defaultModel(role)) !== null ? "ollama" : null, model: null };
     for (const id of ["claude", "codex"] as const) if (await ready(id)) return { provider: id, model: null };
     return { provider: null, model: null };
   }

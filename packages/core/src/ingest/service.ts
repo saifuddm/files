@@ -10,7 +10,8 @@ import type { SweepOutcome, WatchPath } from "./sweep.ts";
  * sweep coalesce into one follow-up sweep.
  */
 
-export type WorkerRequest = { type: "sweep"; id: number } | { type: "close" };
+/** `cancel` is handled at once (not queued behind a sweep): it aborts the running sweep. */
+export type WorkerRequest = { type: "sweep"; id: number } | { type: "cancel" } | { type: "close" };
 export type WorkerReply =
   | ({ type: "done"; id: number } & SweepOutcome)
   | { type: "failed"; id: number; message: string }
@@ -45,6 +46,9 @@ export interface IngestService {
   sweep(): Promise<SweepStats>;
   close(): Promise<void>;
 }
+
+/** After cancel, how long a sweep gets to stop before the worker is terminated. */
+const CLOSE_GRACE_MS = 10_000;
 
 interface Pending {
   id: number;
@@ -176,9 +180,13 @@ export function startIngest(paths: CorePaths, options: IngestOptions = {}): Inge
       for (const watcher of watchers.values()) watcher.close();
       queued?.reject(new Error("ingest service is closed"));
       queued = null;
+      // Cancel the running sweep (its provider calls are killed) instead of waiting for it.
+      if (!dead) worker.postMessage({ type: "cancel" } satisfies WorkerRequest);
+      const stuck = setTimeout(() => void worker.terminate(), CLOSE_GRACE_MS);
       await running?.promise.catch(() => {});
       if (!dead) worker.postMessage({ type: "close" } satisfies WorkerRequest);
       await exited;
+      clearTimeout(stuck);
     },
   };
 }

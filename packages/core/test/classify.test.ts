@@ -2,6 +2,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { acknowledge } from "../src/acks.ts";
 import { openDatabase } from "../src/db/open.ts";
+import { detectPromptSample } from "../src/detect/run.ts";
 import { DB_FILE_NAME } from "../src/paths.ts";
 import { SettingsStore } from "../src/settings.ts";
 import { fakeProvider, fakeProviders, gitRepo, newSweeper, tempDir, write } from "./helpers.ts";
@@ -83,6 +84,40 @@ describe("repeated_correction classification", () => {
     // Within the retry interval the session is not sent again.
     await sweeper.sweep();
     expect(ollama.prompts).toHaveLength(2);
+  });
+});
+
+describe("classification on close and in the preview", () => {
+  it("cancels a running classification when the sweep's signal aborts, without recording a failure", async () => {
+    const home = tempDir();
+    gitRepo(join(home, "repo"));
+    correctedSession(home, "5e55a0b1-0000-4000-8000-000000000004", "2026-12-01", "no, don't use npm");
+    const ollama = fakeProvider("ollama", [], { hang: true });
+    const { sweeper, all } = newSweeper(home, { providers: fakeProviders({ ollama }) });
+    const controller = new AbortController();
+    const sweep = sweeper.sweep(undefined, controller.signal);
+    while (ollama.prompts.length === 0) await new Promise((resolve) => setTimeout(resolve, 10));
+    controller.abort();
+    const { stats } = await sweep;
+    expect(stats).toMatchObject({ sessionsClassified: 0, classificationsFailed: 0 });
+    expect(ollama.signals).toHaveLength(1);
+    expect(all("SELECT error FROM session_detections WHERE detector = 'repeated_correction'")).toEqual([]);
+  }, 5000);
+
+  it("previews the session the classifier sends next, however many newer sessions have nothing to send", async () => {
+    const home = tempDir();
+    gitRepo(join(home, "repo"));
+    correctedSession(home, "5e55a0b1-0000-4000-8000-000000000100", "2026-11-01", "no, we use pnpm here");
+    for (let i = 0; i < 55; i++) correctedSession(home, `5e55a0b1-0000-4000-8000-0000000002${String(i).padStart(2, "0")}`, "2026-12-01", "thanks, looks good");
+    const { sweeper, dataDir, all } = newSweeper(home, { classifyPerPass: 0 });
+    await sweeper.sweep();
+    const db = openDatabase(join(dataDir, DB_FILE_NAME), { readOnly: true });
+    try {
+      const projectId = all<{ project_id: number }>("SELECT DISTINCT project_id FROM sessions")[0]!.project_id;
+      expect(detectPromptSample(db, projectId)).toContain("no, we use pnpm here");
+    } finally {
+      db.close();
+    }
   });
 });
 

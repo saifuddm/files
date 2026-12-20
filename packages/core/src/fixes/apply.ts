@@ -1,14 +1,20 @@
 import { randomUUID } from "node:crypto";
-import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { readTextOrNull } from "../fs.ts";
-import { FixRejected, sha256, type PlannedChange } from "./targets.ts";
+import { realpathOrNull } from "../fs.ts";
+import { FixRejected, readBytesOrNull, sha256, type PlannedChange } from "./targets.ts";
 
 /**
- * Writing fixes to disk (docs/ARCHITECTURE.md, Fixes). Every file is written atomically (temp file in
- * the same directory, then rename) after its previous content is stored under `backups/`. A
- * multi-file apply that fails part way restores the files already written. Revert restores the
- * stored content under the same check: each file must still hold what apply wrote.
+ * Writing fixes to disk (docs/ARCHITECTURE.md, Fixes). File content is bytes throughout.
+ *
+ * Every file change is one operation: the path must still resolve to itself (no symlink swapped in
+ * since the proposal pinned its realpath), its current bytes must hash to what the operation
+ * expects, existing files are replaced atomically (temp file + rename) and new files created
+ * exclusively (hard link of a temp file, which fails if the path exists), and the bytes written are
+ * read back and checked. Backups are written exclusively and verified against the base hash before
+ * any target is touched. When an operation fails, the operations already done are undone under the
+ * same checks: a file that no longer holds what Tripup wrote is never overwritten, and is reported
+ * as not restored.
  */
 
 export interface AppliedFile {
@@ -20,107 +26,193 @@ export interface AppliedFile {
   appliedHash: string;
 }
 
-/** Test seam: the write that puts a file in place. */
-export type WriteFile = (path: string, content: string) => void;
+/**
+ * Test seam: puts bytes at a path. `replace`: atomically over an existing file; `create`: only if the
+ * path does not exist.
+ */
+export type WriteFile = (path: string, bytes: Buffer, mode: "replace" | "create") => void;
 
-export function atomicWrite(path: string, content: string) {
-  const temp = join(dirname(path), `.${basename(path)}.tripup-${randomUUID()}.tmp`);
-  let mode: number | null = null;
-  try {
-    mode = statSync(path).mode & 0o777;
-  } catch {
-    mode = null;
-  }
-  try {
-    writeFileSync(temp, content, { mode: mode ?? 0o644 });
-    if (mode !== null) chmodSync(temp, mode);
-    renameSync(temp, path);
-  } catch (error) {
-    rmSync(temp, { force: true });
-    throw error;
+/** A write that failed part way; `unrestored` lists the files left in a state Tripup did not intend. */
+export class FixWriteFailed extends FixRejected {
+  readonly unrestored: string[];
+  constructor(message: string, unrestored: string[]) {
+    super(message);
+    this.name = "FixWriteFailed";
+    this.unrestored = unrestored;
   }
 }
 
-const currentHash = (path: string): string | null => {
-  const text = readTextOrNull(path);
-  return text === null ? null : sha256(text);
+export function putFile(path: string, bytes: Buffer, mode: "replace" | "create") {
+  const temp = join(dirname(path), `.${basename(path)}.tripup-${randomUUID()}.tmp`);
+  let fileMode = 0o644;
+  if (mode === "replace") fileMode = statSync(path).mode & 0o777;
+  try {
+    const fd = openSync(temp, "wx", fileMode);
+    try {
+      writeSync(fd, bytes);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    if (mode === "replace") renameSync(temp, path);
+    else linkSync(temp, path); // EEXIST when something appeared at the path: never overwritten
+  } finally {
+    rmSync(temp, { force: true });
+  }
+}
+
+const hashOrNull = (path: string): string | null => {
+  const bytes = readBytesOrNull(path);
+  return bytes === null ? null : sha256(bytes);
 };
 
-/** Refuses when any target differs from the proposal's base (path → hash at generation, null = did not exist). */
-export function checkBase(expectedBase: Record<string, string | null>) {
-  for (const [path, expected] of Object.entries(expectedBase)) {
-    const current = currentHash(path);
-    if (current === expected) continue;
+/** One change of one file: from the content hashing to `expect` (null = absent) to `bytes` (null = removed). */
+interface Operation {
+  path: string;
+  expect: string | null;
+  /** The bytes `expect` refers to, for undoing the operation. */
+  previous: Buffer | null;
+  bytes: Buffer | null;
+}
+
+/** The path, or for a missing path its parent, must resolve to itself: no symlink anywhere along it. */
+function checkPinned(path: string, exists: boolean) {
+  const pinned = exists ? path : dirname(path);
+  if (realpathOrNull(pinned) !== pinned) throw new FixRejected(`${path}: no longer resolves to the same file (a symlink or move along the path); refusing to write`);
+}
+
+function runOperation(op: Operation, write: WriteFile, written: () => void) {
+  const current = hashOrNull(op.path);
+  if (current !== op.expect) {
     throw new FixRejected(
-      expected === null ? `${path}: now exists; it was a new file when the fix was generated` : `${path}: changed since the fix was generated; generate it again`,
+      op.expect === null ? `${op.path}: now exists; refusing to overwrite it` : current === null ? `${op.path}: was removed` : `${op.path}: changed on disk; refusing to overwrite it`,
     );
   }
+  if (op.bytes === null) {
+    if (current === null) return;
+    checkPinned(op.path, true);
+    rmSync(op.path);
+    written();
+    return;
+  }
+  if (current === null) mkdirSync(dirname(op.path), { recursive: true });
+  checkPinned(op.path, current !== null);
+  write(op.path, op.bytes, current === null ? "create" : "replace");
+  written();
+  if (hashOrNull(op.path) !== sha256(op.bytes)) throw new FixRejected(`${op.path}: the bytes on disk after writing are not the bytes written`);
 }
 
-/** Applies planned changes after checking every target against the proposal's base. */
-export function applyChanges(changes: PlannedChange[], expectedBase: Record<string, string | null>, backupsDir: string, write: WriteFile = atomicWrite): AppliedFile[] {
-  checkBase(expectedBase);
-  for (const change of changes) {
-    if (!(change.path in expectedBase)) throw new FixRejected(`${change.path}: not part of the generated proposal`);
+/** Runs the operations in order; on failure undoes the ones done and throws FixWriteFailed. */
+function runAll(ops: Operation[], write: WriteFile) {
+  const done: Operation[] = [];
+  for (const op of ops) {
+    try {
+      runOperation(op, write, () => done.push(op));
+    } catch (error) {
+      const unrestored = undo(done, write);
+      const restored = unrestored.length === 0 ? "the files already written were restored" : `NOT restored (changed since, or the restore failed): ${unrestored.join(", ")}`;
+      throw new FixWriteFailed(`writing ${op.path} failed (${(error as Error).message}); ${restored}`, unrestored);
+    }
   }
-  const dir = join(backupsDir, randomUUID());
-  mkdirSync(dir, { recursive: true });
-  const applied: AppliedFile[] = changes.map((change, i) => ({
-    path: change.path,
-    newFile: change.newFile,
-    backup: change.before === null ? null : join(basename(dir), `${i}-${basename(change.path)}`),
-    baseHash: change.baseHash,
-    appliedHash: sha256(change.after),
-  }));
-  changes.forEach((change, i) => {
-    if (change.before !== null) writeFileSync(join(backupsDir, applied[i]!.backup!), change.before);
-  });
-  writeAll(
-    changes.map((change) => ({ path: change.path, content: change.after, previous: change.before })),
-    write,
-  );
-  return applied;
 }
 
-/** Restores what apply replaced. Refuses when any file no longer holds what apply wrote. */
-export function revertChanges(files: AppliedFile[], backupsDir: string, write: WriteFile = atomicWrite) {
-  for (const file of files) {
-    if (currentHash(file.path) !== file.appliedHash) throw new FixRejected(`${file.path}: changed since the fix was applied; revert it by hand`);
+/** Undoes operations newest first; returns the paths it could not put back. */
+function undo(done: Operation[], write: WriteFile): string[] {
+  const unrestored: string[] = [];
+  for (const op of [...done].reverse()) {
+    try {
+      runOperation({ path: op.path, expect: op.bytes === null ? null : sha256(op.bytes), previous: op.bytes, bytes: op.previous }, write, () => {});
+    } catch {
+      unrestored.push(op.path);
+    }
   }
-  writeAll(
-    files.map((file) => ({
-      path: file.path,
-      content: file.backup === null ? null : readFileSync(join(backupsDir, file.backup), "utf8"),
-      previous: readFileSync(file.path, "utf8"),
-    })),
-    write,
-  );
+  return unrestored;
 }
 
 /**
- * Writes each file (null content = delete); if one fails, puts back the ones already written and
- * rethrows. `previous` is each file's content before this write (null = it did not exist).
+ * The files an apply will write, with backup names (relative to the backups dir) chosen up front so
+ * the journal can record them before anything is written.
  */
-function writeAll(files: Array<{ path: string; content: string | null; previous: string | null }>, write: WriteFile) {
-  const done: typeof files = [];
-  try {
-    for (const file of files) {
-      if (file.content === null) rmSync(file.path);
-      else {
-        mkdirSync(dirname(file.path), { recursive: true });
-        write(file.path, file.content);
-      }
-      done.push(file);
+export function plannedFiles(changes: PlannedChange[]): AppliedFile[] {
+  const dir = randomUUID();
+  return changes.map((change, i) => ({
+    path: change.path,
+    newFile: change.newFile,
+    backup: change.before === null ? null : join(dir, `${i}-${basename(change.path)}`),
+    baseHash: change.baseHash,
+    appliedHash: sha256(change.after),
+  }));
+}
+
+/**
+ * Applies planned changes: writes and verifies the backups, then every file. Each change's
+ * expected base is checked again right before its write.
+ */
+export function applyChanges(changes: PlannedChange[], files: AppliedFile[], backupsDir: string, write: WriteFile = putFile) {
+  changes.forEach((change, i) => {
+    const backup = files[i]!.backup;
+    if (change.before === null || backup === null) return;
+    const path = join(backupsDir, backup);
+    mkdirSync(dirname(path), { recursive: true });
+    putFile(path, change.before, "create");
+    if (sha256(readFileSync(path)) !== change.baseHash) throw new FixRejected(`${change.path}: its backup did not verify; nothing was changed`);
+  });
+  runAll(
+    changes.map((change) => ({ path: change.path, expect: change.baseHash, previous: change.before, bytes: change.after })),
+    write,
+  );
+}
+
+/** A file's backup bytes, verified against its base hash. */
+function backupOf(file: AppliedFile, backupsDir: string): Buffer | null {
+  if (file.backup === null) return null;
+  const bytes = readBytesOrNull(join(backupsDir, file.backup));
+  if (bytes === null || sha256(bytes) !== file.baseHash) throw new FixRejected(`${file.path}: its backup is missing or damaged; revert it by hand`);
+  return bytes;
+}
+
+/**
+ * Restores what apply replaced. Refuses when any file no longer holds what apply wrote (a later edit
+ * is never overwritten) or a backup does not verify; a failure part way puts back what was reverted.
+ */
+export function revertChanges(files: AppliedFile[], backupsDir: string, write: WriteFile = putFile) {
+  const ops = files.map((file): Operation => {
+    const current = readBytesOrNull(file.path);
+    if (current === null || sha256(current) !== file.appliedHash) throw new FixRejected(`${file.path}: changed since the fix was applied; revert it by hand`);
+    return { path: file.path, expect: file.appliedHash, previous: current, bytes: backupOf(file, backupsDir) };
+  });
+  runAll(ops, write);
+}
+
+/** Where each file of an apply is now. */
+export function fileStates(files: AppliedFile[]): Array<"base" | "applied" | "other"> {
+  return files.map((file) => {
+    const current = hashOrNull(file.path);
+    if (current === file.appliedHash) return "applied";
+    return current === file.baseHash ? "base" : "other";
+  });
+}
+
+/**
+ * Reconciling an interrupted apply or revert: puts every file that holds the applied content back
+ * to its base (from its verified backup, or removed when apply created it). Files holding anything
+ * else are left alone. Returns the paths not at their base afterwards.
+ */
+export function restoreBase(files: AppliedFile[], backupsDir: string, write: WriteFile = putFile): string[] {
+  const unrestored: string[] = [];
+  const states = fileStates(files);
+  files.forEach((file, i) => {
+    if (states[i] === "base") return;
+    if (states[i] === "other") {
+      unrestored.push(file.path);
+      return;
     }
-  } catch (error) {
-    for (const file of done.reverse()) {
-      try {
-        if (file.previous === null) rmSync(file.path, { force: true });
-        else atomicWrite(file.path, file.previous);
-      } catch {
-        // Best effort; the backup copies stay under backups/.
-      }
+    try {
+      const current = readBytesOrNull(file.path);
+      runOperation({ path: file.path, expect: file.appliedHash, previous: current, bytes: backupOf(file, backupsDir) }, write, () => {});
+    } catch {
+      unrestored.push(file.path);
     }
-    throw new FixRejected(`writing ${files[done.length]?.path ?? "a file"} failed (${(error as Error).message}); the files already written were restored`);
-  }
+  });
+  return unrestored;
 }

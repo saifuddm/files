@@ -89,7 +89,9 @@ export class IngestStore {
          WHERE events.is_replay = 1 AND excluded.is_replay = 0`,
       ),
       replayOwner: db.prepare("SELECT session_id FROM events WHERE dedupe_key = ? AND is_replay = 1"),
-      eventsByCall: db.prepare("SELECT id, kind, path, data FROM events WHERE call_id = ?"),
+      eventsByCall: db.prepare("SELECT id, session_id, kind, path, data FROM events WHERE call_id = ?"),
+      // A session left with no events (its only file re-read empty) keeps nothing it was detected with.
+      purgeEmptyFindings: db.prepare("DELETE FROM findings WHERE session_id = ?1 AND NOT EXISTS (SELECT 1 FROM events WHERE session_id = ?1)"),
       toolByCall: db.prepare("SELECT tool FROM events WHERE call_id = ? AND tool IS NOT NULL AND kind != 'tool_error' LIMIT 1"),
       applyResult: db.prepare("UPDATE events SET result_lines = ?, result_evidence = ?, result_error = ?, exit_code = ?, result_excerpt = ? WHERE id = ?"),
     };
@@ -174,10 +176,15 @@ export class IngestStore {
     return cwd === this.ignoredCwdPrefix.slice(0, -1) || cwd.startsWith(this.ignoredCwdPrefix);
   }
 
-  /** After a session's events changed: recomputes its first and last event time and marks it for detection. */
+  /**
+   * After a session's events (or their results) changed: recomputes its first and last event time
+   * and marks it for detection. A session with no events left is never detected again, so its
+   * findings go now.
+   */
   sessionChanged(id: number) {
     this.statements.sessionBounds.run(id);
     this.statements.invalidateDetections.run(id);
+    this.statements.purgeEmptyFindings.run(id);
   }
 
   /**
@@ -235,11 +242,15 @@ export class IngestStore {
     return { inserted, invalid };
   }
 
-  /** Joins a tool result to every stored event with its call ID. */
-  applyResult(result: ToolResultDraft) {
-    const rows = this.statements.eventsByCall.all(result.callId) as Array<{ id: number; kind: string; path: string | null; data: string }>;
+  /**
+   * Joins a tool result to every stored event with its call ID, and adds the sessions owning them to
+   * `touched`: a result can arrive sweeps after its call, and changes what detectors see.
+   */
+  applyResult(result: ToolResultDraft, touched: Set<number>) {
+    const rows = this.statements.eventsByCall.all(result.callId) as Array<{ id: number; session_id: number; kind: string; path: string | null; data: string }>;
     for (const row of rows) {
       if (row.kind === "tool_error") continue;
+      touched.add(row.session_id);
       const data = JSON.parse(row.data) as { exact?: boolean; rangeShared?: boolean };
       const r = resultFor(
         { kind: row.kind as EventKind, path: row.path, exact: data.exact ?? false, rangeShared: data.rangeShared ?? false },

@@ -240,4 +240,41 @@ export const MIGRATIONS: readonly string[] = [
     PRIMARY KEY (role, scope_key, provider)
   );
   `,
+  // Phase 2 review: fix journal, the fix's own subject document, direct vs skill touches, stable
+  // correction clusters, and acknowledgements bound to a prompt shape.
+  `
+  -- Apply and revert are journaled here before any file is touched; a pending row at startup is reconciled.
+  CREATE TABLE fix_journal (
+    id INTEGER PRIMARY KEY,
+    proposal_id INTEGER NOT NULL REFERENCES fix_proposals(id),
+    action TEXT NOT NULL,
+    apply_id INTEGER REFERENCES applies(id),
+    state TEXT NOT NULL,
+    files TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    error TEXT,
+    unrestored TEXT
+  );
+  CREATE INDEX fix_journal_state ON fix_journal(state);
+
+  ALTER TABLE fix_proposals ADD COLUMN document_id INTEGER REFERENCES documents(id);
+  ALTER TABLE fix_proposals ADD COLUMN title TEXT;
+  ALTER TABLE fix_proposals ADD COLUMN member TEXT;
+  UPDATE fix_proposals SET document_id = (SELECT f.document_id FROM findings f WHERE f.tripup_key = fix_proposals.tripup_key AND f.document_id IS NOT NULL LIMIT 1),
+    title = (SELECT max(f.title) FROM findings f WHERE f.tripup_key = fix_proposals.tripup_key);
+
+  -- direct = 1: the event's path is this document; 0: the event touched the skill (load, command, another file in it).
+  ALTER TABLE document_touches ADD COLUMN direct INTEGER NOT NULL DEFAULT 1;
+
+  CREATE TABLE correction_clusters (
+    id INTEGER PRIMARY KEY,
+    project_id INTEGER NOT NULL REFERENCES projects(id),
+    rule TEXT NOT NULL,
+    negated INTEGER NOT NULL
+  );
+  CREATE INDEX correction_clusters_project ON correction_clusters(project_id);
+
+  ALTER TABLE prompt_acks ADD COLUMN shape TEXT;
+  `,
 ];

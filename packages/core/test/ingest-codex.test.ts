@@ -110,6 +110,10 @@ describe("execCommandLiterals", () => {
     expect(execCommandLiterals("tools.exec_command(args)")).toEqual([{ cmd: null, workdir: null }]);
     expect(execCommandLiterals("tools.exec_command({cmd: base + '/x'})")).toEqual([{ cmd: null, workdir: undefined }]);
     expect(execCommandLiterals("text(ALL_TOOLS)")).toEqual([]);
+    // Shorthand and spread properties are present but not literals: the cwd is unknown, not the session's.
+    expect(execCommandLiterals("tools.exec_command({cmd, workdir})")).toEqual([{ cmd: null, workdir: null }]);
+    expect(execCommandLiterals("tools.exec_command({cmd: 'cat a.md', workdir})")).toEqual([{ cmd: "cat a.md", workdir: null }]);
+    expect(execCommandLiterals("tools.exec_command({cmd: 'cat a.md', ...opts})")).toEqual([{ cmd: "cat a.md", workdir: null }]);
   });
 
   it("needs the whole value to be one literal and tells an absent workdir from a dynamic one", () => {

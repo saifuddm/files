@@ -13,6 +13,8 @@ export const ENVELOPE_SCHEMA_VERSION = 1;
 export const ErrorCode = z.enum([
   "bad_request",
   "unauthorized",
+  /** The request came through a Host or Origin that is not the core's own (DNS rebinding, another web page). */
+  "forbidden",
   "not_found",
   "conflict",
   /** The prompt for this role and scope must be shown and acknowledged before the first send. */
@@ -100,13 +102,20 @@ export const CoreEvent = z.discriminatedUnion("type", [
 ]);
 export type CoreEvent = z.infer<typeof CoreEvent>;
 
-export const AckRequest = z.object({ role: ProviderRole, scope: z.string() });
+/**
+ * Acknowledges the prompt last shown for this role and scope (GET fix-prompt or detect-prompt). The
+ * core refuses when its provider or prompt shape changed since; `provider` and `shape` from the
+ * preview make the binding explicit.
+ */
+export const AckRequest = z.object({ role: ProviderRole, scope: z.string(), provider: ProviderId.nullable().optional(), shape: z.string().optional() });
 /** The user saw the prompt for this role and scope and agreed to send it to this provider. */
 export const Ack = z.object({ role: ProviderRole, scope: z.string(), provider: ProviderId, acknowledgedAt: z.string() });
 export type Ack = z.infer<typeof Ack>;
 export const GenerateFixRequest = z.object({
   /** A failed (or failing) proposal this one escalates from: the next rung of the ladder. */
   escalateFrom: z.number().int().nullable().optional(),
+  /** For a trip-up with `fixPerMember` (an unused_skill roll-up): the member to fix. */
+  member: z.string().nullable().optional(),
 });
 
 /**
@@ -124,7 +133,7 @@ export const API = {
   fixPrompt: {
     method: "GET",
     path: "/v1/tripups/:key/fix-prompt",
-    query: z.object({ escalateFrom: z.string().optional() }),
+    query: z.object({ escalateFrom: z.string().optional(), member: z.string().optional() }),
     response: PromptPreview,
   },
   detectPrompt: { method: "GET", path: "/v1/detect-prompt", query: z.object({ scope: z.string() }), response: PromptPreview },
@@ -143,5 +152,9 @@ export const API = {
 } as const;
 export type ApiName = keyof typeof API;
 
-/** The SSE stream (not an envelope): `data:` lines of CoreEvent JSON. */
+/**
+ * The SSE stream (not an envelope): `data:` lines of CoreEvent JSON. Authenticated like every other
+ * endpoint, by the `Authorization` header only (no `?token=`), so a browser reads it with fetch
+ * streaming (`createApiClient().events`), not `EventSource`.
+ */
 export const EVENTS_PATH = "/v1/events";

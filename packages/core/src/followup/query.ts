@@ -10,7 +10,8 @@ import { MAX_WATCH_DAYS, verdict } from "./verdict.ts";
  * Follow-up on applied fixes (docs/ARCHITECTURE.md, Follow-up), computed from findings, touches,
  * and session documents by query. A session after apply counts when it is idle 30 minutes, started
  * after the apply (and before a revert), and had the applied content: for project documents its
- * own captured hash, for global documents its start time.
+ * own captured hash of every file the fix wrote, for global documents its start time. The fix's
+ * subject document is stored on the proposal, since its findings go away once the fix works.
  */
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -56,8 +57,8 @@ function applies(db: Db, scope: Scope | null, proposalId: number | null): ApplyR
   return db
     .prepare(
       `SELECT p.id AS proposal_id, p.tripup_key, p.detector, p.scope_project_id, p.subject, p.kind, p.summary, a.applied_at, a.reverted_at, a.files,
-         (SELECT f.document_id FROM findings f WHERE f.tripup_key = p.tripup_key AND f.document_id IS NOT NULL LIMIT 1) AS document_id,
-         (SELECT max(f.title) FROM findings f WHERE f.tripup_key = p.tripup_key) AS title
+         coalesce(p.document_id, (SELECT f.document_id FROM findings f WHERE f.tripup_key = p.tripup_key AND f.document_id IS NOT NULL LIMIT 1)) AS document_id,
+         coalesce(p.title, (SELECT max(f.title) FROM findings f WHERE f.tripup_key = p.tripup_key)) AS title
        FROM fix_proposals p JOIN applies a ON a.id = (SELECT max(id) FROM applies WHERE proposal_id = p.id)
        WHERE ${filter.sql} ${proposalId === null ? "" : "AND p.id = ?"} ORDER BY a.applied_at DESC`,
     )
@@ -86,19 +87,22 @@ function compute(db: Db, row: ApplyRow, windowDays: number, now: number): { foll
   const scope: Scope = row.scope_project_id === null ? { kind: "global" } : { kind: "project", projectId: row.scope_project_id };
   const files = JSON.parse(row.files) as AppliedFile[];
   // Project documents the fix wrote: a session had the fix when its root held every applied hash.
+  // A written file the catalog does not know yet (a new file before the next sweep) was in no
+  // session's documents, so no session had the fix.
+  const lookup = db.prepare("SELECT id FROM documents WHERE path = ? AND scope = 'project'");
   const projectTargets =
     scope.kind === "project"
-      ? (files
-          .map((file) => {
-            const doc = db.prepare("SELECT id FROM documents WHERE path = ? AND scope = 'project'").get(file.path) as { id: number } | undefined;
-            return doc ? { id: doc.id, hash: file.appliedHash } : null;
-          })
-          .filter((t): t is { id: number; hash: string } => t !== null))
+      ? files.map((file) => {
+          const doc = lookup.get(file.path) as { id: number } | undefined;
+          return doc ? { id: doc.id, hash: file.appliedHash } : null;
+        })
       : [];
   const hadFixSql =
-    projectTargets.length === 0
+    scope.kind === "global"
       ? "1"
-      : projectTargets.map((_, i) => `EXISTS (SELECT 1 FROM session_documents sd WHERE sd.session_id = s.id AND sd.document_id = :t${i} AND sd.hash = :h${i})`).join(" AND ");
+      : projectTargets.length === 0 || projectTargets.some((t) => t === null)
+        ? "0"
+        : projectTargets.map((_, i) => `EXISTS (SELECT 1 FROM session_documents sd WHERE sd.session_id = s.id AND sd.document_id = :t${i} AND sd.hash = :h${i})`).join(" AND ");
   const params: Record<string, string | number | null> = {
     key: row.tripup_key,
     doc: row.document_id,
@@ -109,6 +113,7 @@ function compute(db: Db, row: ApplyRow, windowDays: number, now: number): { foll
     project: row.scope_project_id,
   };
   projectTargets.forEach((target, i) => {
+    if (!target) return;
     params[`t${i}`] = target.id;
     params[`h${i}`] = target.hash;
   });

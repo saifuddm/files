@@ -129,7 +129,7 @@ class FileWriter {
           this.result.eventsInserted += inserted;
           this.parseErrors += invalid;
           this.result.parseErrors += invalid;
-          for (const result of out.results) this.store.applyResult(result);
+          for (const result of out.results) this.store.applyResult(result, touched);
         }
       }
       for (const id of touched) this.store.sessionChanged(id);

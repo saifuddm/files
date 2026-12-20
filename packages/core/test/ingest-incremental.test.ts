@@ -55,6 +55,34 @@ describe("incremental ingest", () => {
     expect(get("SELECT result_evidence FROM events WHERE call_id = 'toolu_read_past'")).toEqual({ result_evidence: "past_end" });
   });
 
+  it("detects a session again when a result for one of its calls arrives in a later sweep", async () => {
+    const { home, lines, path } = setup();
+    write(join(home, ".agents", "skills", "demo", "SKILL.md"), Array.from({ length: 12 }, (_, i) => `line ${i + 1}`).join("\n") + "\n");
+    // The Read call past the end (index 4) without its result: no finding yet.
+    write(path, lines.slice(0, 5).join("\n") + "\n");
+    const { sweeper, all } = newSweeper(home);
+    await sweeper.sweep();
+    expect(all("SELECT detector FROM findings WHERE session_id IS NOT NULL")).toEqual([]);
+    // The result line adds no event, so the session's last event time does not move.
+    appendFileSync(path, lines[5]! + "\n");
+    await sweeper.sweep();
+    expect(all("SELECT detector FROM findings WHERE session_id IS NOT NULL")).toEqual([{ detector: "read_past_end" }]);
+  });
+
+  it("drops the findings of a session left with no events after its file is re-read", async () => {
+    const { home, lines, path } = setup();
+    write(join(home, ".agents", "skills", "demo", "SKILL.md"), Array.from({ length: 12 }, (_, i) => `line ${i + 1}`).join("\n") + "\n");
+    write(path, lines.join("\n") + "\n");
+    const { sweeper, all } = newSweeper(home);
+    await sweeper.sweep();
+    expect(all("SELECT detector FROM findings WHERE session_id IS NOT NULL")).toEqual([{ detector: "read_past_end" }]);
+    // Truncated to a line with no events: re-read from the start, and the session has nothing left.
+    writeFileSync(path, lines[0]! + "\n");
+    await sweeper.sweep();
+    expect(all("SELECT count(*) AS n FROM events")).toEqual([{ n: 0 }]);
+    expect(all("SELECT detector FROM findings WHERE session_id IS NOT NULL")).toEqual([]);
+  });
+
   it("re-reads a truncated file from the start and replaces its events", async () => {
     const { home, lines, path } = setup();
     write(path, lines.join("\n") + "\n");

@@ -1,11 +1,14 @@
 import type { Agent, DocumentUsage, Scope } from "@tripup/contracts";
 import type { Db } from "../db/open.ts";
 import { scopeFilter } from "./query.ts";
+import { VERSION_SEEN_SQL } from "./versions.ts";
 
 /**
  * Skills and docs (docs/ARCHITECTURE.md, UI): touches per document and agent, and reads per
  * section of the current version. The share of touches per agent is the agent skew column.
- * Read-only documents (plugins, synced) are listed only when something touched them.
+ * Read-only documents (plugins, synced) are listed only when something touched them. Reads are
+ * direct reads of the document (not reads of other files in its skill); the section heatmap counts
+ * only reads of the version on disk now, since its sections are that version's.
  */
 export function documentUsage(db: Db, scope: Scope | null): DocumentUsage[] {
   const filter = scopeFilter(scope, "d.project_id");
@@ -27,7 +30,7 @@ export function documentUsage(db: Db, scope: Scope | null): DocumentUsage[] {
   }>;
   const touches = db
     .prepare(
-      `SELECT t.document_id, s.agent, count(*) AS touches, sum(e.kind = 'read') AS reads, max(e.ts) AS last
+      `SELECT t.document_id, s.agent, count(*) AS touches, sum(e.kind = 'read' AND t.direct = 1) AS reads, max(e.ts) AS last
        FROM document_touches t JOIN events e ON e.id = t.event_id JOIN sessions s ON s.id = t.session_id GROUP BY t.document_id, s.agent`,
     )
     .all() as Array<{ document_id: number; agent: Agent; touches: number; reads: number; last: string }>;
@@ -43,8 +46,9 @@ export function documentUsage(db: Db, scope: Scope | null): DocumentUsage[] {
      WHERE v.document_id = ? AND v.hash = ? ORDER BY s.idx`,
   );
   const readsOf = db.prepare(
-    `SELECT e.start_line, e.end_line, json_extract(e.data, '$.whole') AS whole FROM document_touches t JOIN events e ON e.id = t.event_id
-     WHERE t.document_id = ? AND e.kind = 'read' AND json_extract(e.data, '$.exact')`,
+    `SELECT e.start_line, e.end_line, json_extract(e.data, '$.whole') AS whole
+     FROM document_touches t JOIN events e ON e.id = t.event_id JOIN documents d ON d.id = t.document_id
+     WHERE t.document_id = ? AND t.direct = 1 AND e.kind = 'read' AND json_extract(e.data, '$.exact') AND ${VERSION_SEEN_SQL} = d.current_hash`,
   );
 
   const out: DocumentUsage[] = [];

@@ -59,24 +59,36 @@ export function newSweeper(home: string, options: SweepOptions = {}) {
 }
 
 /** A provider that answers from a script: each generate() takes the next reply (text, or an Error to throw). */
-export function fakeProvider(id: ProviderId, replies: Array<string | Error> = [], options: { local?: boolean; installed?: boolean } = {}) {
+export function fakeProvider(id: ProviderId, replies: Array<string | Error> = [], options: { local?: boolean; installed?: boolean; hang?: boolean } = {}) {
   const prompts: string[] = [];
+  /** Signals of calls that were cancelled (hang mode). */
+  const signals: AbortSignal[] = [];
   const installed = options.installed ?? true;
-  const provider: Provider & { prompts: string[] } = {
+  const provider: Provider & { prompts: string[]; signals: AbortSignal[] } = {
     id,
     local: options.local ?? id === "ollama",
     prompts,
+    signals,
     async status() {
       return { id, installed, signedIn: installed, version: installed ? "1.0.0" : null, local: options.local ?? id === "ollama", detail: null };
     },
     async models() {
-      return [{ id: "fake-model", label: "Fake", isDefault: true }];
+      return [{ id: "fake-model", label: "Fake", isDefault: true, local: options.local ?? id === "ollama" }];
+    },
+    async isLocalModel() {
+      return options.local ?? id === "ollama";
     },
     async defaultModel() {
       return "fake-model";
     },
     async generate(request) {
       prompts.push(request.prompt);
+      if (options.hang) {
+        // Answers only when cancelled, like a CLI killed by the core on close.
+        await new Promise<void>((resolve) => request.signal?.addEventListener("abort", () => resolve(), { once: true }));
+        signals.push(request.signal!);
+        throw new ProviderError("cancelled", null);
+      }
       const reply = replies.shift();
       if (reply === undefined) throw new ProviderError("no scripted reply left", null);
       if (reply instanceof Error) throw reply;

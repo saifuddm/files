@@ -57,7 +57,7 @@ const ModelsCache = z.object({
 const McpList = z.array(z.object({ name: z.string(), enabled: z.boolean() }));
 
 export function codexProvider(env: ProviderEnv, binary = "codex"): Provider {
-  const run = (args: string[], options: { stdin?: string; timeoutMs: number }) => runProcess(binary, args, { cwd: env.runDir, env: env.env, ...options });
+  const run = (args: string[], options: { stdin?: string; timeoutMs: number; signal?: AbortSignal }) => runProcess(binary, args, { cwd: env.runDir, env: env.env, ...options });
 
   const models = async (): Promise<ModelInfo[]> => {
     let cache: z.infer<typeof ModelsCache>;
@@ -67,12 +67,13 @@ export function codexProvider(env: ProviderEnv, binary = "codex"): Provider {
       return [];
     }
     const listed = cache.models.filter((model) => model.visibility !== "hide").sort((a, b) => (a.priority ?? 99) - (b.priority ?? 99));
-    return listed.map((model, i) => ({ id: model.slug, label: model.display_name ?? model.slug, isDefault: i === 0 }));
+    return listed.map((model, i) => ({ id: model.slug, label: model.display_name ?? model.slug, isDefault: i === 0, local: false }));
   };
 
   /** Without the list no override could turn every server off, so the call fails instead. */
-  const enabledMcpServers = async (): Promise<string[]> => {
-    const result = await run([...NO_PLUGIN_ARGS, "mcp", "list", "--json"], { timeoutMs: MCP_LIST_TIMEOUT_MS });
+  const enabledMcpServers = async (signal: AbortSignal | undefined): Promise<string[]> => {
+    const result = await run([...NO_PLUGIN_ARGS, "mcp", "list", "--json"], { timeoutMs: MCP_LIST_TIMEOUT_MS, ...(signal ? { signal } : {}) });
+    if (result.cancelled) throw new ProviderError("Codex CLI call cancelled: the core is stopping", null);
     const parsed = result.exitCode === 0 ? McpList.safeParse(safeJson(result.stdout)) : null;
     if (!parsed?.success) throw new ProviderError("Codex could not list its MCP servers to turn them off", [result.stdout, result.stderr].join("\n"));
     return parsed.data.filter((server) => server.enabled).map((server) => server.name);
@@ -91,6 +92,9 @@ export function codexProvider(env: ProviderEnv, binary = "codex"): Provider {
       return { id: "codex", installed: true, signedIn, version: versionOf(version.stdout), local: false, detail: signedIn ? null : "Not signed in: run `codex login`." };
     },
     models,
+    async isLocalModel() {
+      return false;
+    },
     async defaultModel() {
       return (await models())[0]?.id ?? null;
     },
@@ -100,8 +104,8 @@ export function codexProvider(env: ProviderEnv, binary = "codex"): Provider {
       const outputPath = join(env.runDir, `codex-output-${id}.txt`);
       try {
         writeFileSync(schemaPath, JSON.stringify(request.jsonSchema));
-        const args = codexExecArgs({ model: request.model, effort: request.effort, schemaPath, outputPath, mcpServers: await enabledMcpServers() });
-        const result = await run(args, { stdin: request.prompt, timeoutMs: request.timeoutMs });
+        const args = codexExecArgs({ model: request.model, effort: request.effort, schemaPath, outputPath, mcpServers: await enabledMcpServers(request.signal) });
+        const result = await run(args, { stdin: request.prompt, timeoutMs: request.timeoutMs, ...(request.signal ? { signal: request.signal } : {}) });
         let output = "";
         try {
           output = readFileSync(outputPath, "utf8");
@@ -109,6 +113,7 @@ export function codexProvider(env: ProviderEnv, binary = "codex"): Provider {
           // Missing when the run failed before answering.
         }
         const raw = [output, result.stderr && `--- stderr ---\n${result.stderr.slice(-4000)}`].filter(Boolean).join("\n");
+        if (result.cancelled) throw new ProviderError("Codex CLI call cancelled: the core is stopping", raw);
         if (result.timedOut) throw new ProviderError(`Codex CLI timed out after ${Math.round(request.timeoutMs / 1000)} s`, raw);
         if (result.spawnError) throw new ProviderError(`Codex CLI could not start: ${result.spawnError}`, raw);
         if (result.exitCode !== 0) throw new ProviderError(`Codex CLI exited with code ${result.exitCode}: ${(result.stderr || result.stdout).trim().slice(-500)}`, raw);

@@ -11,25 +11,29 @@ import {
   type FixProposal,
   type FixStatus,
   type PromptPreview,
+  type ProviderId,
   type ProviderRole,
   type Scope,
+  type TripupDetail,
 } from "@tripup/contracts";
-import { acknowledge, isAcknowledged } from "../acks.ts";
+import { acknowledge, isAcknowledged, PROMPT_SHAPES } from "../acks.ts";
 import { transaction, type Db } from "../db/open.ts";
 import { detectPromptSample } from "../detect/run.ts";
 import { CoreError } from "../errors.ts";
 import { generateJson, ProviderError } from "../providers/index.ts";
-import type { SettingsStore } from "../settings.ts";
-import { getTripup } from "../tripups/query.ts";
-import { applyChanges, checkBase, revertChanges, type AppliedFile, type WriteFile } from "./apply.ts";
+import type { ResolvedChoice, SettingsStore } from "../settings.ts";
+import { getTripup, tripupForMember } from "../tripups/query.ts";
+import { applyChanges, fileStates, plannedFiles, restoreBase, revertChanges, FixWriteFailed, type AppliedFile, type WriteFile } from "./apply.ts";
 import { unifiedDiff } from "./diff.ts";
 import { fixPrompt, promptContext } from "./prompt.ts";
 import { describeTextOnly, FixRejected, isApplicableKind, normalizeProviderOutput, planChanges, type PlannedChange } from "./targets.ts";
 
 /**
  * Fix proposals (docs/ARCHITECTURE.md, Fixes): generation with the `fix` provider, validation,
- * apply, and revert. Generation state lives on the proposal row (generating, ready, failed + error);
- * apply and revert are recorded in `applies`.
+ * apply, and revert. Generation state lives on the proposal row (generating, ready, failed + error).
+ * Apply and revert are journaled in `fix_journal` before any file is touched and recorded in
+ * `applies` after; a journal entry still pending at startup (the core stopped, or the final commit
+ * failed) is reconciled against the files on disk.
  */
 
 export interface FixServiceOptions {
@@ -60,10 +64,19 @@ interface ProposalRow {
   diffs: string | null;
   raw_output: string | null;
   escalated_from: number | null;
+  member: string | null;
   created_at: string;
   updated_at: string;
   applied_at: string | null;
   reverted_at: string | null;
+}
+
+interface JournalRow {
+  id: number;
+  proposal_id: number;
+  action: "apply" | "revert";
+  apply_id: number | null;
+  files: string;
 }
 
 const PROPOSAL_SELECT = `SELECT p.*,
@@ -76,6 +89,11 @@ const scopeOfRow = (projectId: number | null): Scope => (projectId === null ? { 
 export class FixService {
   private readonly options: FixServiceOptions;
   private readonly db: Db;
+  /** Generations in flight, cancelled and awaited by close() before the database closes. */
+  private readonly running = new Map<Promise<void>, AbortController>();
+  /** The provider and prompt shape last shown per (role, scope): an acknowledgement must match it. */
+  private readonly shown = new Map<string, { provider: ProviderId; shape: string }>();
+  private closed = false;
 
   constructor(options: FixServiceOptions) {
     this.options = options;
@@ -87,19 +105,24 @@ export class FixService {
     this.db.prepare("UPDATE fix_proposals SET status = 'failed', error = 'interrupted: the core stopped while generating', updated_at = ? WHERE status = 'generating'").run(now());
   }
 
+  /** Cancels running generations (their provider processes are killed) and waits for them to record it. */
+  async close() {
+    this.closed = true;
+    for (const controller of this.running.values()) controller.abort();
+    await Promise.all(this.running.keys());
+  }
+
   list(tripupKey: string | null): FixProposal[] {
     const rows = this.db.prepare(`${PROPOSAL_SELECT} ${tripupKey ? "WHERE p.tripup_key = ?" : ""} ORDER BY p.id DESC`).all(...(tripupKey ? [tripupKey] : [])) as unknown as ProposalRow[];
     return rows.map(toProposal);
   }
 
   get(id: number): FixProposal {
-    const row = this.db.prepare(`${PROPOSAL_SELECT} WHERE p.id = ?`).get(id) as unknown as ProposalRow | undefined;
-    if (!row) throw new CoreError("not_found", `no fix proposal ${id}`);
-    return toProposal(row);
+    return toProposal(this.row(id));
   }
 
-  async fixPromptPreview(key: string, escalateFrom: number | null): Promise<PromptPreview> {
-    const { tripup, prompt } = this.buildPrompt(key, escalateFrom);
+  async fixPromptPreview(key: string, escalateFrom: number | null, member: string | null = null): Promise<PromptPreview> {
+    const { tripup, prompt } = this.buildPrompt(key, escalateFrom, member);
     return this.preview("fix", tripup.scope, prompt);
   }
 
@@ -110,45 +133,74 @@ export class FixService {
     return this.preview("detect", scope, prompt);
   }
 
-  async acknowledge(role: ProviderRole, scopeText: string): Promise<Ack> {
+  /**
+   * Records that prompts of a role may go to the provider for a scope. The acknowledgement binds to
+   * what the user was shown: the provider and prompt shape of the last preview for this role and
+   * scope (and, when the request names them, those too). A provider that changed since is refused.
+   */
+  async acknowledge(role: ProviderRole, scopeText: string, seen: { provider?: ProviderId | null; shape?: string } = {}): Promise<Ack> {
     const scope = parseScopeKey(scopeText);
     if (!scope) throw new CoreError("bad_request", `bad scope ${JSON.stringify(scopeText)}: use global or project:<id>`);
+    const key = scopeKey(scope);
     const choice = await this.options.settings.resolve(role);
     if (!choice) throw new CoreError("bad_request", `no ${role} provider is set`);
+    const shown = this.shown.get(`${role}\0${key}`);
+    if (!shown) throw new CoreError("conflict", `show the ${role} prompt for ${key} first (GET ${role === "fix" ? "/v1/tripups/:key/fix-prompt" : "/v1/detect-prompt"})`);
+    const current = { provider: choice.provider.id, shape: PROMPT_SHAPES[role] };
+    const mismatch =
+      shown.provider !== current.provider || shown.shape !== current.shape || (seen.provider != null && seen.provider !== current.provider) || (seen.shape !== undefined && seen.shape !== current.shape);
+    if (mismatch) throw new CoreError("conflict", `the ${role} provider or prompt changed since it was shown (now ${current.provider}); show the prompt again`);
     const at = now();
-    acknowledge(this.db, role, scopeKey(scope), choice.provider.id, at);
-    return { role, scope: scopeKey(scope), provider: choice.provider.id, acknowledgedAt: at };
+    acknowledge(this.db, role, key, choice.provider.id, at);
+    return { role, scope: key, provider: choice.provider.id, acknowledgedAt: at };
   }
 
   /** Starts generating a fix; resolves with the `generating` proposal. Progress arrives as `fix_updated` events. */
-  async generate(key: string, escalateFrom: number | null): Promise<FixProposal> {
-    const { tripup, prompt, previous } = this.buildPrompt(key, escalateFrom);
+  async generate(key: string, escalateFrom: number | null, member: string | null = null): Promise<FixProposal> {
+    if (this.closed) throw new CoreError("core_unavailable", "the core is stopping");
+    const { tripup, prompt, previous } = this.buildPrompt(key, escalateFrom, member);
     if (!tripup.applicable) throw new CoreError("conflict", "this trip-up is about read-only documents or a plugin roll-up; it has no fix to apply");
     const choice = await this.options.settings.resolve("fix");
     if (!choice) throw new CoreError("bad_request", "no fix provider is set and none is signed in (claude or codex)");
-    if (!choice.provider.local && !isAcknowledged(this.db, "fix", scopeKey(tripup.scope), choice.provider.id)) {
+    if (!choice.local && !isAcknowledged(this.db, "fix", scopeKey(tripup.scope), choice.provider.id)) {
       throw new CoreError("ack_required", `show the prompt (GET fix-prompt) and acknowledge sending it to ${choice.provider.id} for ${scopeKey(tripup.scope)} first`);
     }
-    if (this.db.prepare("SELECT 1 FROM fix_proposals WHERE tripup_key = ? AND status = 'generating'").get(key)) {
+    if (this.db.prepare("SELECT 1 FROM fix_proposals WHERE tripup_key = ? AND member IS ? AND status = 'generating'").get(key, member)) {
       throw new CoreError("conflict", "a fix for this trip-up is already being generated");
     }
     const at = now();
     const { id } = this.db
       .prepare(
-        `INSERT INTO fix_proposals (tripup_key, detector, scope_project_id, subject, status, provider, model, prompt, escalated_from, created_at, updated_at)
-         VALUES (?, ?, ?, ?, 'generating', ?, ?, ?, ?, ?, ?) RETURNING id`,
+        `INSERT INTO fix_proposals (tripup_key, detector, scope_project_id, subject, member, document_id, title, status, provider, model, prompt, escalated_from, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'generating', ?, ?, ?, ?, ?, ?) RETURNING id`,
       )
-      .get(key, tripup.detector, tripup.scope.kind === "global" ? null : tripup.scope.projectId, tripup.subject, choice.provider.id, choice.model, prompt, previous?.id ?? null, at, at) as { id: number };
+      .get(
+        key,
+        tripup.detector,
+        tripup.scope.kind === "global" ? null : tripup.scope.projectId,
+        tripup.subject,
+        member,
+        tripup.document?.id ?? null,
+        tripup.title,
+        choice.provider.id,
+        choice.model,
+        prompt,
+        previous?.id ?? null,
+        at,
+        at,
+      ) as { id: number };
     this.emitUpdate(id);
-    void this.runGeneration(id, tripup.scope, prompt, choice);
+    const controller = new AbortController();
+    const run = this.runGeneration(id, tripup.scope, prompt, choice, controller.signal).finally(() => this.running.delete(run));
+    this.running.set(run, controller);
     return this.get(id);
   }
 
-  private async runGeneration(id: number, scope: Scope, prompt: string, choice: NonNullable<Awaited<ReturnType<SettingsStore["resolve"]>>>) {
+  private async runGeneration(id: number, scope: Scope, prompt: string, choice: ResolvedChoice, signal: AbortSignal) {
     let raw: string | null = null;
     try {
       const effort = (await this.options.settings.get()).effort;
-      const reply = await generateJson(choice.provider, { prompt, schema: FixProviderOutput, model: choice.model, effort, role: "fix" });
+      const reply = await generateJson(choice.provider, { prompt, schema: FixProviderOutput, model: choice.model, effort, role: "fix", signal });
       raw = reply.raw;
       const output = FixProposalOutput.parse(normalizeProviderOutput(reply.value));
       const planned = isApplicableKind(output.kind) ? planChanges(this.db, scope, output) : describeTextOnly(output);
@@ -159,67 +211,160 @@ export class FixService {
         .run(output.kind, output.summary, output.rationale, JSON.stringify(output), JSON.stringify(baseHashes(planned)), JSON.stringify(diffsOf(planned)), now(), id);
     } catch (error) {
       if (error instanceof ProviderError) raw = error.raw;
-      this.db
-        .prepare("UPDATE fix_proposals SET status = 'failed', error = ?, raw_output = ?, updated_at = ? WHERE id = ?")
-        .run((error as Error).message.slice(0, 2000), raw?.slice(0, 100_000) ?? null, now(), id);
+      const message = signal.aborted ? "interrupted: the core stopped while generating" : (error as Error).message.slice(0, 2000);
+      this.db.prepare("UPDATE fix_proposals SET status = 'failed', error = ?, raw_output = ?, updated_at = ? WHERE id = ?").run(message, raw?.slice(0, 100_000) ?? null, now(), id);
     }
     this.emitUpdate(id);
   }
 
+  /**
+   * Applies a ready (or reverted) proposal. Every target must still be the file the proposal was
+   * generated against (same realpath, same bytes). The journal row is committed before any file is
+   * written; backups are written and verified, then the files; the apply is recorded last.
+   */
   apply(id: number): FixProposal {
     const row = this.row(id);
     if (row.status !== "ready" && row.status !== "reverted") throw new CoreError("conflict", `proposal ${id} is ${row.status}; only a ready or reverted proposal can be applied`);
     if (!row.kind || !isApplicableKind(row.kind)) throw new CoreError("conflict", `${row.kind ?? "this"} fixes are shown as text only; install them by hand`);
     const output = FixProposalOutput.parse(JSON.parse(row.changes!));
-    let applied: AppliedFile[];
+    const base = JSON.parse(row.base_hashes!) as Record<string, string | null>;
+    let planned: PlannedChange[];
     try {
-      const base = JSON.parse(row.base_hashes!) as Record<string, string | null>;
-      checkBase(base);
-      const planned = planChanges(this.db, scopeOfRow(row.scope_project_id), output);
-      applied = applyChanges(planned, base, this.backupsDir(), this.options.write);
+      planned = planChanges(this.db, scopeOfRow(row.scope_project_id), output);
+      checkAgainstBase(planned, base);
     } catch (error) {
-      if (error instanceof FixRejected) throw new CoreError("conflict", error.message);
-      throw error;
+      throw asConflict(error);
+    }
+    const files = plannedFiles(planned);
+    const journal = this.journal(id, "apply", null, files);
+    try {
+      applyChanges(planned, files, this.backupsDir(), this.options.write);
+    } catch (error) {
+      this.journalFailed(journal, error);
+      throw asConflict(error);
     }
     const at = now();
-    transaction(this.db, () => {
-      this.db.prepare("INSERT INTO applies (proposal_id, applied_at, files) VALUES (?, ?, ?)").run(id, at, JSON.stringify(applied));
-      this.db.prepare("UPDATE fix_proposals SET status = 'applied', error = NULL, updated_at = ? WHERE id = ?").run(at, id);
-    });
+    transaction(this.db, () => this.recordApply(id, journal, files, at));
     this.options.filesChanged();
     this.emitUpdate(id);
     return this.get(id);
   }
 
+  /** Reverts the latest apply: every file must still hold what apply wrote, and its backup must verify. */
   revert(id: number): FixProposal {
     const row = this.row(id);
     const apply = this.db.prepare("SELECT id, files FROM applies WHERE proposal_id = ? AND reverted_at IS NULL ORDER BY id DESC LIMIT 1").get(id) as
       | { id: number; files: string }
       | undefined;
     if (row.status !== "applied" || !apply) throw new CoreError("conflict", `proposal ${id} is ${row.status}; only an applied proposal can be reverted`);
+    const files = JSON.parse(apply.files) as AppliedFile[];
+    if (this.pendingJournal(id)) throw new CoreError("conflict", `proposal ${id} has an apply or revert in progress`);
+    const journal = this.journal(id, "revert", apply.id, files);
     try {
-      revertChanges(JSON.parse(apply.files) as AppliedFile[], this.backupsDir(), this.options.write);
+      revertChanges(files, this.backupsDir(), this.options.write);
     } catch (error) {
-      if (error instanceof FixRejected) throw new CoreError("conflict", error.message);
-      throw error;
+      this.journalFailed(journal, error);
+      throw asConflict(error);
     }
     const at = now();
-    transaction(this.db, () => {
-      this.db.prepare("UPDATE applies SET reverted_at = ? WHERE id = ?").run(at, apply.id);
-      this.db.prepare("UPDATE fix_proposals SET status = 'reverted', updated_at = ? WHERE id = ?").run(at, id);
-    });
+    transaction(this.db, () => this.recordRevert(id, journal, apply.id, at));
     this.options.filesChanged();
     this.emitUpdate(id);
     return this.get(id);
   }
 
-  private buildPrompt(key: string, escalateFrom: number | null) {
-    const tripup = getTripup(this.db, key);
+  /**
+   * Startup: settles every journal entry left pending. An apply whose files all hold the applied
+   * content is recorded; otherwise files holding the applied content go back to their verified
+   * backups. A revert finishes putting files back to their base. Files holding anything else (a
+   * later edit) are never overwritten and are reported on the proposal's error as not restored.
+   */
+  reconcile() {
+    const pending = this.db.prepare("SELECT id, proposal_id, action, apply_id, files FROM fix_journal WHERE state = 'pending' ORDER BY id").all() as unknown as JournalRow[];
+    for (const entry of pending) {
+      try {
+        this.reconcileEntry(entry);
+      } catch {
+        // Still pending (the database was busy): tried again at the next start.
+      }
+    }
+  }
+
+  private reconcileEntry(entry: JournalRow) {
+    const files = JSON.parse(entry.files) as AppliedFile[];
+    const at = now();
+    if (entry.action === "apply" && fileStates(files).every((state) => state === "applied")) {
+      transaction(this.db, () => this.recordApply(entry.proposal_id, entry.id, files, at));
+    } else {
+      const unrestored = restoreBase(files, this.backupsDir(), this.options.write);
+      if (entry.action === "revert" && unrestored.length === 0) {
+        transaction(this.db, () => this.recordRevert(entry.proposal_id, entry.id, entry.apply_id!, at));
+      } else {
+        const what = entry.action === "apply" ? "applying; the apply was undone" : "reverting";
+        const message = `interrupted: the core stopped while ${what}${unrestored.length > 0 ? `; NOT restored (changed since, or the restore failed): ${unrestored.join(", ")}` : ""}`;
+        transaction(this.db, () => {
+          this.db.prepare("UPDATE fix_journal SET state = 'failed', finished_at = ?, error = ?, unrestored = ? WHERE id = ?").run(at, message, JSON.stringify(unrestored), entry.id);
+          this.db.prepare("UPDATE fix_proposals SET error = ?, updated_at = ? WHERE id = ?").run(message, at, entry.proposal_id);
+        });
+      }
+    }
+    this.options.filesChanged();
+    this.emitUpdate(entry.proposal_id);
+  }
+
+  private recordApply(proposalId: number, journalId: number, files: AppliedFile[], at: string) {
+    const { id: applyId } = this.db.prepare("INSERT INTO applies (proposal_id, applied_at, files) VALUES (?, ?, ?) RETURNING id").get(proposalId, at, JSON.stringify(files)) as { id: number };
+    this.db.prepare("UPDATE fix_proposals SET status = 'applied', error = NULL, updated_at = ? WHERE id = ?").run(at, proposalId);
+    this.db.prepare("UPDATE fix_journal SET state = 'done', apply_id = ?, finished_at = ? WHERE id = ?").run(applyId, at, journalId);
+  }
+
+  private recordRevert(proposalId: number, journalId: number, applyId: number, at: string) {
+    this.db.prepare("UPDATE applies SET reverted_at = ? WHERE id = ?").run(at, applyId);
+    this.db.prepare("UPDATE fix_proposals SET status = 'reverted', error = NULL, updated_at = ? WHERE id = ?").run(at, proposalId);
+    this.db.prepare("UPDATE fix_journal SET state = 'done', finished_at = ? WHERE id = ?").run(at, journalId);
+  }
+
+  /** Commits a pending journal entry; throws (before any file is touched) when the database refuses. */
+  private journal(proposalId: number, action: "apply" | "revert", applyId: number | null, files: AppliedFile[]): number {
+    return transaction(this.db, () => {
+      if (this.pendingJournal(proposalId)) throw new CoreError("conflict", `proposal ${proposalId} has an apply or revert in progress`);
+      return (
+        this.db
+          .prepare("INSERT INTO fix_journal (proposal_id, action, apply_id, state, files, started_at) VALUES (?, ?, ?, 'pending', ?, ?) RETURNING id")
+          .get(proposalId, action, applyId, JSON.stringify(files), now()) as { id: number }
+      ).id;
+    });
+  }
+
+  private pendingJournal(proposalId: number): boolean {
+    return this.db.prepare("SELECT 1 FROM fix_journal WHERE proposal_id = ? AND state = 'pending'").get(proposalId) !== undefined;
+  }
+
+  /** A write that failed (and was undone as far as possible): the journal says so. If even that fails, startup reconciles it. */
+  private journalFailed(journalId: number, error: unknown) {
+    const unrestored = error instanceof FixWriteFailed ? error.unrestored : [];
+    try {
+      this.db
+        .prepare("UPDATE fix_journal SET state = 'failed', finished_at = ?, error = ?, unrestored = ? WHERE id = ?")
+        .run(now(), (error as Error).message.slice(0, 2000), JSON.stringify(unrestored), journalId);
+    } catch {
+      // Left pending: reconcile() settles it at the next start.
+    }
+  }
+
+  private buildPrompt(key: string, escalateFrom: number | null, member: string | null) {
+    let tripup: TripupDetail | null = getTripup(this.db, key);
     if (!tripup) throw new CoreError("not_found", `no trip-up ${key}`);
+    if (member !== null) {
+      tripup = tripupForMember(this.db, tripup, member);
+      if (!tripup) throw new CoreError("bad_request", `${JSON.stringify(member)} is not a member of trip-up ${key} that can be fixed on its own`);
+    } else if (tripup.fixPerMember) {
+      throw new CoreError("bad_request", `trip-up ${key} rolls up ${tripup.members.length} skills: fix one member at a time (member = one of its members)`);
+    }
     let previous: { id: number; kind: FixKind; summary: string | null } | null = null;
     if (escalateFrom !== null) {
       const row = this.row(escalateFrom);
-      if (row.tripup_key !== key || !row.kind) throw new CoreError("bad_request", `proposal ${escalateFrom} is not a generated fix for this trip-up`);
+      if (row.tripup_key !== key || row.member !== member || !row.kind) throw new CoreError("bad_request", `proposal ${escalateFrom} is not a generated fix for this trip-up`);
       previous = { id: row.id, kind: row.kind, summary: row.summary };
     }
     return { tripup, previous, prompt: fixPrompt(tripup, promptContext(this.db, tripup), previous) };
@@ -227,14 +372,17 @@ export class FixService {
 
   private async preview(role: ProviderRole, scope: Scope, prompt: string): Promise<PromptPreview> {
     const choice = await this.options.settings.resolve(role);
+    const shape = PROMPT_SHAPES[role];
+    if (choice) this.shown.set(`${role}\0${scopeKey(scope)}`, { provider: choice.provider.id, shape });
     return {
       role,
       scope,
       provider: choice?.provider.id ?? null,
       model: choice?.model ?? null,
-      local: choice?.provider.local ?? false,
+      local: choice?.local ?? false,
       prompt,
-      acknowledged: choice ? choice.provider.local || isAcknowledged(this.db, role, scopeKey(scope), choice.provider.id) : false,
+      shape,
+      acknowledged: choice ? choice.local || isAcknowledged(this.db, role, scopeKey(scope), choice.provider.id) : false,
     };
   }
 
@@ -256,12 +404,32 @@ export class FixService {
 
 const now = () => new Date().toISOString();
 
+const asConflict = (error: unknown) => (error instanceof FixRejected ? new CoreError("conflict", error.message) : error);
+
+/**
+ * The proposal pinned each target's realpath and bytes at generation: the same files must come out
+ * of planning now, with the same content (new files still absent).
+ */
+function checkAgainstBase(planned: PlannedChange[], base: Record<string, string | null>) {
+  for (const change of planned) {
+    if (!(change.path in base)) throw new FixRejected(`${change.path}: not the file the fix was generated against (its path resolves elsewhere now); generate it again`);
+    if (change.baseHash !== base[change.path]) {
+      throw new FixRejected(base[change.path] === null ? `${change.path}: now exists; it was a new file when the fix was generated` : `${change.path}: changed since the fix was generated; generate it again`);
+    }
+  }
+  if (planned.length !== Object.keys(base).length) throw new FixRejected("the proposal's files changed since it was generated; generate it again");
+}
+
 function baseHashes(planned: PlannedChange[]): Record<string, string | null> {
   return Object.fromEntries(planned.map((change) => [change.path, change.baseHash]));
 }
 
 function diffsOf(planned: PlannedChange[]): FixChangeView[] {
-  return planned.map((change) => ({ path: change.path, newFile: change.newFile, diff: unifiedDiff(change.path, change.before, change.after) }));
+  return planned.map((change) => ({
+    path: change.path,
+    newFile: change.newFile,
+    diff: unifiedDiff(change.path, change.before === null ? null : change.before.toString("utf8"), change.after.toString("utf8")),
+  }));
 }
 
 function toProposal(row: ProposalRow): FixProposal {
@@ -270,6 +438,7 @@ function toProposal(row: ProposalRow): FixProposal {
     tripupKey: row.tripup_key,
     detector: row.detector,
     scope: scopeOfRow(row.scope_project_id),
+    member: row.member,
     status: row.status,
     error: row.error,
     kind: row.kind,

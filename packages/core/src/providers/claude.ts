@@ -9,10 +9,10 @@ import { ProviderError, STATUS_TIMEOUT_MS, versionOf, type GenerateReply, type G
  */
 
 const MODELS: ModelInfo[] = [
-  { id: "sonnet", label: "Sonnet (latest)", isDefault: true },
-  { id: "opus", label: "Opus (latest)", isDefault: false },
-  { id: "fable", label: "Fable (latest)", isDefault: false },
-  { id: "haiku", label: "Haiku (latest)", isDefault: false },
+  { id: "sonnet", label: "Sonnet (latest)", isDefault: true, local: false },
+  { id: "opus", label: "Opus (latest)", isDefault: false, local: false },
+  { id: "fable", label: "Fable (latest)", isDefault: false, local: false },
+  { id: "haiku", label: "Haiku (latest)", isDefault: false, local: false },
 ];
 
 /** The `claude` arguments for one generation. `detect` calls also skip user and project settings. */
@@ -60,7 +60,7 @@ export function claudeStructuredOutput(stdout: string): unknown {
 }
 
 export function claudeProvider(env: ProviderEnv, binary = "claude"): Provider {
-  const run = (args: string[], options: { stdin?: string; timeoutMs: number }) => runProcess(binary, args, { cwd: env.runDir, env: env.env, ...options });
+  const run = (args: string[], options: { stdin?: string; timeoutMs: number; signal?: AbortSignal }) => runProcess(binary, args, { cwd: env.runDir, env: env.env, ...options });
   return {
     id: "claude",
     local: false,
@@ -88,12 +88,16 @@ export function claudeProvider(env: ProviderEnv, binary = "claude"): Provider {
     async models() {
       return MODELS;
     },
+    async isLocalModel() {
+      return false;
+    },
     async defaultModel(role) {
       return role === "detect" ? "haiku" : "sonnet";
     },
     async generate(request: GenerateRequest): Promise<GenerateReply> {
-      const result = await run(claudeGenerateArgs(request), { stdin: request.prompt, timeoutMs: request.timeoutMs });
+      const result = await run(claudeGenerateArgs(request), { stdin: request.prompt, timeoutMs: request.timeoutMs, ...(request.signal ? { signal: request.signal } : {}) });
       const raw = [result.stdout, result.stderr].filter(Boolean).join("\n--- stderr ---\n");
+      if (result.cancelled) throw new ProviderError("Claude CLI call cancelled: the core is stopping", raw);
       if (result.timedOut) throw new ProviderError(`Claude CLI timed out after ${Math.round(request.timeoutMs / 1000)} s`, raw);
       if (result.spawnError) throw new ProviderError(`Claude CLI could not start: ${result.spawnError}`, raw);
       if (result.exitCode !== 0) {

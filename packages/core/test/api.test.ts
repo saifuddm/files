@@ -1,4 +1,5 @@
 import { readFileSync, statSync, existsSync, writeFileSync } from "node:fs";
+import { request as httpRequest } from "node:http";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { ApiError, createApiClient, type CoreEvent, type FixProposal } from "@tripup/contracts";
@@ -8,7 +9,7 @@ import { fakeProvider, fakeProviders, fixture, gitRepo, tempDir, write } from ".
 const SKILL_TEXT = Array.from({ length: 12 }, (_, i) => (i === 0 ? "# Demo" : `line ${i + 1}`)).join("\n") + "\n";
 
 /** A home whose Claude transcript reads ~/.agents/skills/demo/SKILL.md past its end (a read_past_end trip-up). */
-async function coreWithTripup() {
+async function coreWithTripup(options: { hang?: boolean } = {}) {
   /** The fake claude's scripted replies; tests push onto it. */
   const replies: Array<string | Error> = [];
   const home = tempDir();
@@ -17,11 +18,12 @@ async function coreWithTripup() {
   write(skill, SKILL_TEXT);
   write(join(home, ".claude", "projects", "-repo", "5e55a0b1-1111-4111-8111-111111111111.jsonl"), fixture("claude/main.jsonl", home));
   const dataDir = tempDir();
-  const claude = fakeProvider("claude", replies);
+  const claude = fakeProvider("claude", replies, options.hang ? { hang: true } : {});
+  const codex = fakeProvider("codex", []);
   const events: CoreEvent[] = [];
   const core = await startCore(
     { home, dataDir },
-    { watch: false, intervalMs: 0, initialSweep: false, classify: false, providers: fakeProviders({ claude }), onEvent: (event) => events.push(event) },
+    { watch: false, intervalMs: 0, initialSweep: false, classify: false, providers: fakeProviders({ claude, codex }), onEvent: (event) => events.push(event) },
   );
   const client = createApiClient({ baseUrl: core.url, token: core.info.token });
   await client.scan();
@@ -38,6 +40,19 @@ async function settled(client: ReturnType<typeof createApiClient>, id: number): 
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
   throw new Error("fix never settled");
+}
+
+/** A raw HTTP request (fetch cannot set Host), answering status, headers, and body. */
+function raw(url: string, headers: Record<string, string>, method = "GET"): Promise<{ status: number; headers: Record<string, unknown>; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(url, { method, headers }, (res) => {
+      let body = "";
+      res.on("data", (chunk: Buffer) => (body += chunk.toString("utf8")));
+      res.on("end", () => resolve({ status: res.statusCode!, headers: res.headers, body }));
+    });
+    req.on("error", reject);
+    req.end();
+  });
 }
 
 async function rejection(promise: Promise<unknown>): Promise<ApiError> {
@@ -75,6 +90,43 @@ describe("HTTP API", () => {
     }
   });
 
+  it("refuses other Hosts and Origins, allows only the app's origins, and takes the token from the header only", async () => {
+    const { core } = await coreWithTripup();
+    const port = core.info.port;
+    const auth = { authorization: `Bearer ${core.info.token}` };
+    try {
+      // DNS rebinding: a name that resolves to 127.0.0.1 is still the wrong Host.
+      const rebound = await raw(`${core.url}/v1/status`, { ...auth, host: `evil.example:${port}` });
+      expect(rebound.status).toBe(403);
+      expect(JSON.parse(rebound.body)).toMatchObject({ ok: false, error: { code: "forbidden" } });
+      expect((await raw(`${core.url}/v1/status`, { ...auth, host: `localhost:${port}` })).status).toBe(200);
+
+      // Another web page, even with the token.
+      const foreign = await raw(`${core.url}/v1/status`, { ...auth, origin: "https://evil.example" });
+      expect(foreign.status).toBe(403);
+      expect(foreign.headers["access-control-allow-origin"]).toBeUndefined();
+      expect((await raw(`${core.url}/v1/status`, { origin: "https://evil.example", "access-control-request-method": "GET" }, "OPTIONS")).status).toBe(403);
+
+      // The app's own origins get CORS for exactly that origin.
+      for (const origin of ["http://127.0.0.1:5733", "tripup://app"]) {
+        const preflight = await raw(`${core.url}/v1/status`, { origin, "access-control-request-method": "GET" }, "OPTIONS");
+        expect(preflight.status).toBe(204);
+        expect(preflight.headers["access-control-allow-origin"]).toBe(origin);
+        const ok = await raw(`${core.url}/v1/status`, { ...auth, origin });
+        expect(ok.status).toBe(200);
+        expect(ok.headers["access-control-allow-origin"]).toBe(origin);
+      }
+
+      // SSE takes the header too, never a query token.
+      expect((await fetch(`${core.url}/v1/events?token=${core.info.token}`)).status).toBe(401);
+      const stream = await fetch(`${core.url}/v1/events`, { headers: auth });
+      expect(stream.status).toBe(200);
+      await stream.body?.cancel();
+    } finally {
+      await core.close();
+    }
+  });
+
   it("writes core.json with mode 0600 for connectToCore, and removes it on close", async () => {
     const { core, dataDir } = await coreWithTripup();
     const path = join(dataDir, "core.json");
@@ -100,6 +152,15 @@ describe("HTTP API", () => {
       const detail = await client.tripup(tripup!.key);
       expect(detail.evidence[0]).toMatchObject({ agent: "claude", path: skill });
 
+      // Skills and docs: both reads of SKILL.md are direct reads, but they happened before Tripup first
+      // observed the file, so the section heatmap (of the version on disk now) does not count them.
+      const usage = (await client.usage("global")).find((u) => u.document.path === skill)!;
+      expect(usage.reads).toBe(2);
+      expect(usage.sections.map((section) => section.reads)).toEqual([0]);
+      // Once the version they read is known to be this one, the ranged read (lines 1–3) counts; the read past the end does not.
+      core.db.exec("UPDATE document_observations SET observed_at = '2026-11-01T00:00:00.000Z'");
+      expect((await client.usage("global")).find((u) => u.document.path === skill)!.sections.map((section) => section.reads)).toEqual([1]);
+
       const controller = new AbortController();
       const seen: CoreEvent[] = [];
       const stream = client.events((event) => {
@@ -118,6 +179,75 @@ describe("HTTP API", () => {
 });
 
 describe("fixes through the API", () => {
+  it("binds an acknowledgement to the provider and prompt shape that were shown", async () => {
+    const { core, client } = await coreWithTripup();
+    try {
+      await client.updateSettings({ fix: { provider: "claude", model: "sonnet" } });
+      const [tripup] = await client.tripups();
+      // Nothing shown yet: nothing to acknowledge.
+      expect((await rejection(client.acknowledge("fix", "global"))).code).toBe("conflict");
+      const shown = await client.fixPrompt(tripup!.key);
+      expect(shown).toMatchObject({ provider: "claude", shape: "fix/1", acknowledged: false });
+      // The provider changes after the prompt was shown: the acknowledgement is refused.
+      await client.updateSettings({ fix: { provider: "codex", model: "m" } });
+      expect((await rejection(client.acknowledge("fix", "global", shown))).code).toBe("conflict");
+      expect((await rejection(client.acknowledge("fix", "global"))).code).toBe("conflict");
+      const again = await client.fixPrompt(tripup!.key);
+      expect((await rejection(client.acknowledge("fix", "global", { provider: "codex", shape: "fix/0" }))).code).toBe("conflict");
+      expect(await client.acknowledge("fix", "global", again)).toMatchObject({ provider: "codex" });
+      expect((await client.fixPrompt(tripup!.key)).acknowledged).toBe(true);
+    } finally {
+      await core.close();
+    }
+  });
+
+  it("cancels a running generation on close, kills its provider call, and records it before the database closes", async () => {
+    const { core, client, claude, events } = await coreWithTripup({ hang: true });
+    await client.updateSettings({ fix: { provider: "claude", model: "sonnet" } });
+    const [tripup] = await client.tripups();
+    await client.fixPrompt(tripup!.key);
+    await client.acknowledge("fix", "global");
+    const proposal = await client.generateFix(tripup!.key);
+    while (claude.prompts.length === 0) await new Promise((resolve) => setTimeout(resolve, 10));
+    await core.close();
+    expect(claude.signals).toHaveLength(1);
+    expect(claude.signals[0]!.aborted).toBe(true);
+    expect(events).toContainEqual({ type: "fix_updated", proposalId: proposal.id, tripupKey: tripup!.key, status: "failed" });
+  });
+
+  it("fixes one member of an unused-skill roll-up at a time", async () => {
+    const { core, client, skill, replies } = await coreWithTripup();
+    try {
+      await client.updateSettings({ fix: { provider: "claude", model: "sonnet" } });
+      const doc = core.db.prepare("SELECT id, skill_dir FROM documents WHERE path = ?").get(skill) as { id: number; skill_dir: string };
+      const skills = [
+        { member: doc.skill_dir, name: "demo", documentId: doc.id },
+        { member: "/elsewhere/skills/other", name: "other", documentId: doc.id },
+      ];
+      core.db
+        .prepare(
+          `INSERT INTO findings (session_id, detector, detector_version, tripup_key, scope_project_id, subject, title, document_id, applicable, event_ids, first_ts, last_ts, data)
+           VALUES (NULL, 'unused_skill', 2, 'rollup', NULL, 'unused-skills', '2 skills unused', NULL, 1, '[]', '2026-11-20', '2026-12-20', ?)`,
+        )
+        .run(JSON.stringify({ members: skills.map((s) => s.member), skills, sessions: 25 }));
+      const detail = await client.tripup("rollup");
+      expect(detail).toMatchObject({ fixPerMember: true, applicable: true, members: [doc.skill_dir, "/elsewhere/skills/other"] });
+      expect((await rejection(client.fixPrompt("rollup"))).code).toBe("bad_request");
+      expect((await rejection(client.fixPrompt("rollup", undefined, "/not/a/member"))).code).toBe("bad_request");
+
+      const preview = await client.fixPrompt("rollup", undefined, doc.skill_dir);
+      expect(preview.prompt).toContain("Trip-up: Skill demo unused in 25 sessions over 30 days");
+      expect(preview.prompt).toContain(`<document path="${skill}">`);
+      await client.acknowledge("fix", "global", preview);
+      replies.push(JSON.stringify({ kind: "skill_description", summary: "s", rationale: "r", changes: [{ path: skill, edits: [{ oldText: "# Demo\n", newText: "# Demo skill\n" }], newContent: null }] }));
+      const ready = await settled(client, (await client.generateFix("rollup", undefined, doc.skill_dir)).id);
+      expect(ready).toMatchObject({ status: "ready", member: doc.skill_dir });
+      expect(core.db.prepare("SELECT document_id, title FROM fix_proposals WHERE id = ?").get(ready.id)).toEqual({ document_id: doc.id, title: "Skill demo unused in 25 sessions over 30 days" });
+    } finally {
+      await core.close();
+    }
+  });
+
   it("shows the prompt and needs an acknowledgement before sending to a cloud provider; then generates, applies, and reverts", async () => {
     const { core, client, skill, claude, replies } = await coreWithTripup();
     try {

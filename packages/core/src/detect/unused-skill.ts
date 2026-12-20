@@ -4,12 +4,23 @@ import type { FindingDraft } from "./detectors.ts";
 /**
  * unused_skill (docs/ARCHITECTURE.md, Detectors), a scope-level detector: a user-authored skill
  * installed for the whole window that no session in its scope touched, while enough sessions ran
- * there to expect a touch. Read-only skills (plugins, synced, Codex system) roll up into one
- * non-applicable finding per source.
+ * there to expect a touch. A scope's unused skills roll up into one finding listing them (each is
+ * still fixed on its own, as a member); read-only skills (plugins, synced, Codex system) roll up into
+ * one non-applicable finding per source.
  */
 
 export const UNUSED_SKILL_WINDOW_DAYS = 30;
 export const UNUSED_SKILL_MIN_SESSIONS = 20;
+/** The subject of a scope's roll-up of its own unused skills. */
+export const UNUSED_SKILLS_SUBJECT = "unused-skills";
+
+/** One skill of a roll-up: `member` is its directory (absolute for global skills, project-relative for project skills). */
+export interface UnusedSkillMember {
+  member: string;
+  name: string;
+  /** The skill's SKILL.md. */
+  documentId: number;
+}
 
 export interface UnusedSkillInput {
   /** The window (now − 30 days to now), ISO. */
@@ -25,7 +36,8 @@ export interface UnusedSkillInput {
 
 export function unusedSkillFindings(index: CatalogIndex, input: UnusedSkillInput): FindingDraft[] {
   const findings: FindingDraft[] = [];
-  const rollups = new Map<string, { skills: Set<string>; sessions: number }>();
+  const own = new Map<number | null, { members: UnusedSkillMember[]; sessions: number }>();
+  const plugins = new Map<string, { skills: Set<string>; sessions: number }>();
   for (const skill of index.skills) {
     if (!skill.skillMd) continue;
     const installed = input.installedAt(skill);
@@ -36,33 +48,43 @@ export function unusedSkillFindings(index: CatalogIndex, input: UnusedSkillInput
     if (skill.documents.some((doc) => input.touchedDocumentIds.has(doc.id))) continue;
     if (skill.readOnly) {
       const source = skill.source ?? "read-only skills";
-      const rollup = rollups.get(source) ?? { skills: new Set(), sessions };
+      const rollup = plugins.get(source) ?? { skills: new Set(), sessions };
       rollup.skills.add(skill.name);
-      rollups.set(source, rollup);
+      plugins.set(source, rollup);
       continue;
     }
+    const rollup = own.get(scopeProjectId) ?? { members: [], sessions };
+    rollup.members.push({ member: skill.scope === "global" ? skill.dir : (skill.relDir ?? skill.dir), name: skill.name, documentId: skill.skillMd.id });
+    own.set(scopeProjectId, rollup);
+  }
+  const days = `${UNUSED_SKILL_WINDOW_DAYS} days`;
+  for (const [scopeProjectId, rollup] of own) {
+    const skills = rollup.members.sort((a, b) => a.member.localeCompare(b.member));
     findings.push({
       detector: "unused_skill",
       sessionId: null,
       scopeProjectId,
-      subject: skill.scope === "global" ? skill.dir : (skill.relDir ?? skill.dir),
-      title: `Skill ${skill.name} unused in ${sessions} sessions over ${UNUSED_SKILL_WINDOW_DAYS} days`,
-      documentId: skill.skillMd.id,
+      subject: UNUSED_SKILLS_SUBJECT,
+      title:
+        skills.length === 1
+          ? `Skill ${skills[0]!.name} unused in ${rollup.sessions} sessions over ${days}`
+          : `${skills.length} skills unused in ${rollup.sessions} sessions over ${days}`,
+      documentId: null,
       applicable: true,
       eventIds: [],
       firstTs: input.windowStart,
       lastTs: input.windowEnd,
-      data: { skill: skill.name, sessions },
+      data: { members: skills.map((s) => s.member), skills, sessions: rollup.sessions },
     });
   }
-  for (const [source, rollup] of rollups) {
+  for (const [source, rollup] of plugins) {
     const members = [...rollup.skills].sort();
     findings.push({
       detector: "unused_skill",
       sessionId: null,
       scopeProjectId: null,
       subject: `plugin:${source}`,
-      title: `${source}: ${members.length} skill${members.length === 1 ? "" : "s"} unused in ${rollup.sessions} sessions over ${UNUSED_SKILL_WINDOW_DAYS} days`,
+      title: `${source}: ${members.length} skill${members.length === 1 ? "" : "s"} unused in ${rollup.sessions} sessions over ${days}`,
       documentId: null,
       applicable: false,
       eventIds: [],

@@ -15,7 +15,8 @@ import { markdownSections } from "./markdown.ts";
  * Every write is split in two: a `plan*` step that does the filesystem work (discovery, reading,
  * hashing) outside any transaction, and an `apply*` step that only runs SQL, which callers wrap in a
  * short transaction. A file that exists but cannot be read is left out of the plan, so it is retried
- * next sweep instead of being recorded as absent.
+ * next sweep instead of being recorded as absent; a session capture that would rely on such a file's
+ * stale catalog row waits for the next sweep too.
  */
 
 /** A document's content as read from disk. */
@@ -101,7 +102,7 @@ export class CatalogStore {
       ),
       insertObservation: db.prepare("INSERT INTO document_observations (document_id, observed_at, hash) VALUES (?, ?, ?)"),
       insertSection: db.prepare("INSERT INTO sections (version_id, idx, level, title, start_line, end_line) VALUES (?, ?, ?, ?, ?, ?)"),
-      projectDocs: db.prepare("SELECT id, rel_path, current_hash, gone_at FROM documents WHERE scope = 'project' AND project_id = ?"),
+      projectDocs: db.prepare("SELECT id, path, rel_path, size, mtime_ms, current_hash, gone_at FROM documents WHERE scope = 'project' AND project_id = ?"),
       insertSessionDoc: db.prepare(
         "INSERT INTO session_documents (session_id, document_id, hash, captured_at) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
       ),
@@ -128,7 +129,8 @@ export class CatalogStore {
   /**
    * Brings one scope's documents in line with the plan: new documents, new versions and observed
    * transitions for changed content, `gone_at` (and a removal observation) for documents no longer
-   * found. Returns how many changed.
+   * found. Content too large to read is an observation with a null hash (unknown), so events after
+   * it are never joined to the content before. Returns how many changed.
    */
   applyScope(plan: ScopePlan): number {
     let changed = 0;
@@ -151,8 +153,10 @@ export class CatalogStore {
       const hash = content === "too_large" ? null : this.recordVersion(id, content);
       this.statements.updateDocStat.run(file.size, file.mtimeMs, hash, id);
       const transition = !row || hash !== row.current_hash || row.gone_at !== null;
-      if (transition && hash !== null) this.statements.insertObservation.run(id, observedAt, hash);
-      if (transition) changed++;
+      if (transition) {
+        this.statements.insertObservation.run(id, observedAt, hash);
+        changed++;
+      }
     }
     for (const { row, observedAt } of plan.gone) {
       this.statements.markGone.run(observedAt, row.id);
@@ -177,11 +181,21 @@ export class CatalogStore {
 
   /**
    * Reads the project documents as they are at the session's own root (its worktree). Null when a
-   * document exists there but cannot be read: the capture is retried next sweep.
+   * document exists there but cannot be read: the capture is retried next sweep. In the main
+   * checkout the catalog's rows are the session's hashes, so the capture also waits while any row
+   * is behind the file on disk (a changed file the catalog could not read this sweep).
    */
   planCapture(sessionId: number, projectId: number, projectRoot: string, sessionRoot: string): CapturePlan | null {
     const plan: CapturePlan = { sessionId, projectId, projectRoot, sameCheckout: sessionRoot === projectRoot, added: [], hashes: new Map() };
-    if (plan.sameCheckout) return plan;
+    if (plan.sameCheckout) {
+      const docs = this.statements.projectDocs.all(projectId) as Array<{ path: string; size: number | null; mtime_ms: number | null; gone_at: string | null }>;
+      for (const doc of docs) {
+        if (doc.gone_at !== null) continue;
+        const stat = statOrNull(doc.path);
+        if (stat === null || stat.size !== doc.size || stat.mtimeMs !== doc.mtime_ms) return null;
+      }
+      return plan;
+    }
     const known = new Set((this.statements.projectDocs.all(projectId) as Array<{ rel_path: string }>).map((row) => row.rel_path));
     for (const file of discoverProjectDocuments(sessionRoot)) if (!known.has(file.relPath)) plan.added.push(file);
     for (const relPath of [...known, ...plan.added.map((file) => file.relPath)]) {

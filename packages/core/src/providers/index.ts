@@ -30,6 +30,8 @@ export async function generateJson<T>(
   const { $schema: _, ...jsonSchema } = z.toJSONSchema(schema) as Record<string, unknown>;
   let last: ProviderError | null = null;
   for (let attempt = 0; attempt < 2; attempt++) {
+    // A cancelled call (the core is stopping) is not retried.
+    if (request.signal?.aborted) throw last ?? new ProviderError(`${provider.id} call cancelled: the core is stopping`, null);
     try {
       const reply = await provider.generate({ ...rest, jsonSchema, timeoutMs: request.timeoutMs ?? GENERATE_TIMEOUT_MS[request.role] });
       let json: unknown;

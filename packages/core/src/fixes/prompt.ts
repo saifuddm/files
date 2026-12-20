@@ -82,6 +82,9 @@ function skillMdOf(db: Db, documentId: number): string | null {
   return row?.skill_dir ? join(row.skill_dir, "SKILL.md") : null;
 }
 
+/** Bump when fixPrompt changes what it sends: acknowledgements cover one shape. */
+export const FIX_PROMPT_SHAPE = "fix/1";
+
 export function fixPrompt(tripup: TripupDetail, { documents, skillFiles }: PromptContext, previous: { kind: FixKind; summary: string | null } | null): string {
   const evidence = tripup.evidence
     .map((item, i) => [`${i + 1}. ${item.ts} (${item.agent}) ${item.action}`, item.excerpt ? `   result: ${item.excerpt.replaceAll("\n", "\n   ")}` : null].filter(Boolean).join("\n"))

@@ -6,9 +6,15 @@ import { CoreError } from "../errors.ts";
 
 /**
  * The core's HTTP server (docs/ARCHITECTURE.md, API): JSON endpoints from the contracts' `API` table
- * in the versioned envelope, bearer-token auth on every request, and an SSE stream of changes on
- * `/v1/events`. Bound to 127.0.0.1 only.
+ * in the versioned envelope, bearer-token auth on every request (the `Authorization` header only,
+ * the SSE stream included), and an SSE stream of changes on `/v1/events`. Bound to 127.0.0.1 only;
+ * a request whose Host is not this server's own (`127.0.0.1:<port>` or `localhost:<port>`) is
+ * refused, so a DNS-rebound name cannot reach it, and browsers get CORS only for the app's own
+ * origins.
  */
+
+/** The web UI's Vite dev server and the desktop app's `tripup://app` protocol. */
+export const DEFAULT_ALLOWED_ORIGINS: readonly string[] = ["http://127.0.0.1:5733", "http://localhost:5733", "tripup://app"];
 
 export interface RequestInput {
   params: Record<string, string>;
@@ -21,6 +27,7 @@ export type Handlers = { [N in ApiName]: (input: RequestInput) => unknown | Prom
 const STATUS: Record<ErrorCode, number> = {
   bad_request: 400,
   unauthorized: 401,
+  forbidden: 403,
   not_found: 404,
   conflict: 409,
   ack_required: 428,
@@ -45,12 +52,13 @@ export interface ApiServer {
   close(): Promise<void>;
 }
 
-export function createApiServer(token: string, handlers: Handlers): ApiServer {
+export function createApiServer(token: string, handlers: Handlers, allowedOrigins: readonly string[] = DEFAULT_ALLOWED_ORIGINS): ApiServer {
   const streams = new Set<ServerResponse>();
   const expected = Buffer.from(`Bearer ${token}`);
-  const authorized = (request: IncomingMessage, url: URL) => {
-    const header = request.headers.authorization ?? (url.pathname === EVENTS_PATH && url.searchParams.has("token") ? `Bearer ${url.searchParams.get("token")}` : "");
-    const given = Buffer.from(header);
+  const origins = new Set(allowedOrigins);
+  let port = 0;
+  const authorized = (request: IncomingMessage) => {
+    const given = Buffer.from(request.headers.authorization ?? "");
     return given.length === expected.length && timingSafeEqual(given, expected);
   };
 
@@ -59,15 +67,23 @@ export function createApiServer(token: string, handlers: Handlers): ApiServer {
   });
 
   async function handle(request: IncomingMessage, response: ServerResponse) {
-    // The token is the protection; CORS only lets a UI served from another local origin send it.
-    response.setHeader("access-control-allow-origin", "*");
+    const host = request.headers.host;
+    if (host !== `127.0.0.1:${port}` && host !== `localhost:${port}`) throw new CoreError("forbidden", `requests must be addressed to 127.0.0.1:${port} or localhost:${port}`);
+    // Non-browser clients (the CLI, Electron main) send no Origin. A browser page gets CORS only for
+    // the app's own origins; any other origin is refused outright.
+    const origin = request.headers.origin;
+    if (origin !== undefined) {
+      if (!origins.has(origin)) throw new CoreError("forbidden", `origin ${origin} may not call the Tripup core`);
+      response.setHeader("access-control-allow-origin", origin);
+      response.setHeader("vary", "origin");
+    }
     if (request.method === "OPTIONS") {
-      response.writeHead(204, { "access-control-allow-headers": "authorization, content-type", "access-control-allow-methods": "GET, POST, PUT" });
+      response.writeHead(204, { "access-control-allow-headers": "authorization, content-type", "access-control-allow-methods": "GET, POST, PUT", "access-control-max-age": "600" });
       response.end();
       return;
     }
     const url = new URL(request.url ?? "/", "http://127.0.0.1");
-    if (!authorized(request, url)) throw new CoreError("unauthorized", "missing or wrong bearer token (see core.json)");
+    if (!authorized(request)) throw new CoreError("unauthorized", "missing or wrong bearer token in the Authorization header (see core.json)");
     if (url.pathname === EVENTS_PATH && request.method === "GET") {
       openStream(response);
       return;
@@ -110,7 +126,8 @@ export function createApiServer(token: string, handlers: Handlers): ApiServer {
         server.once("error", reject);
         server.listen(0, "127.0.0.1", () => {
           server.off("error", reject);
-          resolve((server.address() as { port: number }).port);
+          port = (server.address() as { port: number }).port;
+          resolve(port);
         });
       });
     },

@@ -43,6 +43,12 @@ describe("verdict", () => {
   const base: VerdictInput = { baselineEligible: 20, baselineTripped: 10, eligible: 0, tripped: 0, inScope: 0, hadFix: 0, daysSinceApply: 1 };
   const at = (fields: Partial<VerdictInput>) => verdict({ ...base, ...fields });
 
+  it("does not call a tail exactly at the significance level significant (2/10 baseline, 1 of 1 after: P = 0.1)", () => {
+    const result = at({ baselineEligible: 10, baselineTripped: 2, eligible: 1, tripped: 1, inScope: 1, hadFix: 1 });
+    expect(result.pMore).toBeCloseTo(0.1, 12);
+    expect(result.verdict).toBe("watching");
+  });
+
   it("says not_merged when sessions ran in scope but none had the fix, before any baseline check", () => {
     expect(at({ inScope: 5, hadFix: 0, baselineEligible: 3 }).verdict).toBe("not_merged");
   });

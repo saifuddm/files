@@ -54,7 +54,7 @@ function fixture() {
     }
     return id;
   };
-  return { db, session };
+  return { db, session, fix };
 }
 
 const followup = (db: Db, id: number) => getFollowup(db, id, 30, NOW)!;
@@ -108,5 +108,25 @@ describe("follow-up", () => {
     expect(followup(db, 2)).toMatchObject({ verdict: "watching", counts: { inScope: 1 } });
     session(day(12), { project: null, reads: 2 });
     expect(followup(db, 2)).toMatchObject({ verdict: "working" });
+  });
+
+  it("keeps watching an unused_skill fix by its own document after the finding goes away", () => {
+    const { db, session } = fixture();
+    // The proposal stored its subject document; the scope-level finding is gone once the skill is touched.
+    db.exec("UPDATE fix_proposals SET document_id = 2, title = 'Skill x unused' WHERE id = 2; DELETE FROM findings WHERE tripup_key = 'unused'");
+    session(day(12), { project: null, reads: 2 });
+    expect(followup(db, 2)).toMatchObject({ verdict: "working", title: "Skill x unused" });
+  });
+
+  it("counts no session as having a project fix until every file it wrote is in the session's documents", () => {
+    const { db, session, fix } = fixture();
+    // The fix also created /r/notes.md, which the catalog does not know yet.
+    fix(3, "loop", "reread_loop", 1, [
+      { path: "/r/AGENTS.md", newFile: false, backup: "b", baseHash: "H0", appliedHash: "H1" },
+      { path: "/r/notes.md", newFile: true, backup: null, baseHash: null, appliedHash: "N1" },
+    ]);
+    for (let i = 0; i < 10; i++) session(day(1 + (i % 9)), { hash: "H0", tripped: i % 2 === 0 });
+    session(day(13), { hash: "H1" });
+    expect(followup(db, 3)).toMatchObject({ verdict: "not_merged", counts: { eligible: 0, inScope: 1 } });
   });
 });

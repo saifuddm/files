@@ -88,7 +88,8 @@ export class Sweeper {
     this.db.close();
   }
 
-  async sweep(onProgress?: (done: number, total: number) => void): Promise<SweepOutcome> {
+  /** `signal` stops the sweep between files and cancels classification (the core is stopping). */
+  async sweep(onProgress?: (done: number, total: number) => void, signal?: AbortSignal): Promise<SweepOutcome> {
     const startedAt = new Date();
     const stats: SweepStats = {
       startedAt: startedAt.toISOString(),
@@ -130,6 +131,7 @@ export class Sweeper {
       .filter((file) => needsIngest(file, rows.get(file.path), PARSER_VERSIONS[file.agent]))
       .sort((a, b) => b.mtimeMs - a.mtimeMs);
     for (const [index, file] of pending.entries()) {
+      signal?.throwIfAborted();
       try {
         const result = await this.ingestFile(file);
         stats.filesIngested++;
@@ -148,7 +150,8 @@ export class Sweeper {
     stats.sessionsResolved = this.resolveSessions();
     stats.documentsChanged = this.syncCatalog();
     this.captureSessionDocuments();
-    Object.assign(stats, await this.detection.run());
+    signal?.throwIfAborted();
+    Object.assign(stats, await this.detection.run(signal));
     stats.elapsedMs = Date.now() - startedAt.getTime();
     return { stats, watchPaths: this.watchPaths() };
   }

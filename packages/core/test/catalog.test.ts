@@ -1,7 +1,7 @@
-import { rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { discoverGlobalDocuments } from "../src/catalog/discover.ts";
+import { discoverGlobalDocuments, MAX_DOCUMENT_BYTES } from "../src/catalog/discover.ts";
 import { markdownSections } from "../src/catalog/markdown.ts";
 import { fixture, gitRepo, gitWorktree, newSweeper, tempDir, write } from "./helpers.ts";
 
@@ -123,6 +123,48 @@ describe("catalog observations and session captures", () => {
     expect(rows.map((row) => row.hash)).toEqual([a, b, a, null]);
     expect([...rows].sort((x, y) => x.observed_at.localeCompare(y.observed_at)).map((row) => row.hash)).toEqual([a, b, a, null]);
     expect(all("SELECT current_hash, gone_at IS NOT NULL AS gone FROM documents")).toEqual([{ current_hash: null, gone: 1 }]);
+  });
+
+  it("records content too large to read as an unknown transition, not as the old content", async () => {
+    const home = tempDir();
+    const skill = join(home, ".agents", "skills", "demo", "SKILL.md");
+    write(skill, "# A\n");
+    const { sweeper, all } = newSweeper(home);
+    await sweeper.sweep();
+    writeFileSync(skill, "x".repeat(MAX_DOCUMENT_BYTES + 1));
+    await sweeper.sweep();
+    expect(all<{ hash: string | null }>("SELECT hash FROM document_observations ORDER BY rowid").map((row) => row.hash === null)).toEqual([false, true]);
+    expect(all("SELECT current_hash, gone_at FROM documents")).toEqual([{ current_hash: null, gone_at: null }]);
+  });
+
+  it("waits to capture a main-checkout session while a changed document cannot be read", async () => {
+    const home = tempDir();
+    const repo = join(home, "repo");
+    gitRepo(repo);
+    const agents = join(repo, "AGENTS.md");
+    write(agents, "# v1\n");
+    write(join(home, ".claude", "projects", "-repo", "aaaaaaaa-0000-4000-8000-000000000001.jsonl"), fixture("claude/main.jsonl", home));
+    const { sweeper, all } = newSweeper(home);
+    await sweeper.sweep();
+    // AGENTS.md changes and cannot be read when a new session arrives.
+    writeFileSync(agents, "# v2\nchanged\n");
+    chmodSync(agents, 0o000);
+    const second = "aaaaaaaa-0000-4000-8000-000000000002";
+    write(join(home, ".claude", "projects", "-repo", `${second}.jsonl`), fixture("claude/main.jsonl", home));
+    try {
+      await sweeper.sweep();
+      expect(all("SELECT documents_captured_at FROM sessions WHERE external_id = ?", second)).toEqual([{ documents_captured_at: null }]);
+    } finally {
+      chmodSync(agents, 0o644);
+    }
+    await sweeper.sweep();
+    expect(
+      all(
+        `SELECT v.line_count FROM session_documents sd JOIN sessions s ON s.id = sd.session_id JOIN document_versions v ON v.document_id = sd.document_id AND v.hash = sd.hash
+         WHERE s.external_id = ?`,
+        second,
+      ),
+    ).toEqual([{ line_count: 2 }]);
   });
 
   it("captures a document removed from the main checkout as absent", async () => {

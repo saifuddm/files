@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { parseScopeKey, type CoreEvent, type CoreInfo, type CoreStatus, type Scope, type SweepStats } from "@tripup/contracts";
+import { parseScopeKey, type CoreEvent, type CoreInfo, type CoreStatus, type ProviderId, type Scope, type SweepStats } from "@tripup/contracts";
 import { openDatabase, type Db } from "./db/open.ts";
 import { CoreError } from "./errors.ts";
 import { FixService } from "./fixes/service.ts";
@@ -11,7 +11,7 @@ import { acquireCoreLock } from "./lock.ts";
 import { DB_FILE_NAME, providerRunDir, type CorePaths } from "./paths.ts";
 import { createProviders, OLLAMA_URL, type Providers } from "./providers/index.ts";
 import { removeCoreInfo, writeCoreInfo } from "./core-info.ts";
-import { createApiServer, type Handlers } from "./server/http.ts";
+import { createApiServer, DEFAULT_ALLOWED_ORIGINS, type Handlers } from "./server/http.ts";
 import { SettingsStore } from "./settings.ts";
 import { getTripup, listScopes, listTripups } from "./tripups/query.ts";
 import { documentUsage } from "./tripups/usage.ts";
@@ -25,6 +25,8 @@ export interface CoreOptions extends Omit<IngestOptions, "onStart" | "onSweep" |
   providers?: Providers;
   /** Every change the core broadcasts on /v1/events, for in-process callers. */
   onEvent?: (event: CoreEvent) => void;
+  /** Browser origins allowed to call the API (CORS). Default: the Vite dev server and the desktop app (`DEFAULT_ALLOWED_ORIGINS`). */
+  allowedOrigins?: readonly string[];
 }
 
 export interface Core {
@@ -90,7 +92,10 @@ export async function startCore(paths: CorePaths, options: CoreOptions = {}): Pr
     const background = () => void ingest.sweep().catch(() => {}); // reported through onError
 
     const fixes = new FixService({ db, dataDir: paths.dataDir, settings, emit, filesChanged: background });
+    // Runs before the database closes: running generations are cancelled and record it.
+    cleanups.push(() => fixes.close());
     fixes.failInterrupted();
+    fixes.reconcile();
     const startedAt = new Date().toISOString();
     const windowDays = async () => (await settings.get()).followupWindowDays;
 
@@ -101,13 +106,16 @@ export async function startCore(paths: CorePaths, options: CoreOptions = {}): Pr
       tripups: ({ query }) => listTripups(db, scopeParam(query.scope)),
       tripup: ({ params }) => getTripup(db, params.key!) ?? notFound(`no trip-up ${params.key}`),
       usage: ({ query }) => documentUsage(db, scopeParam(query.scope)),
-      fixPrompt: ({ params, query }) => fixes.fixPromptPreview(params.key!, query.escalateFrom ? Number(query.escalateFrom) : null),
+      fixPrompt: ({ params, query }) => fixes.fixPromptPreview(params.key!, query.escalateFrom ? Number(query.escalateFrom) : null, query.member ?? null),
       detectPrompt: ({ query }) => fixes.detectPromptPreview(query.scope ?? ""),
       acknowledge: ({ body }) => {
-        const { role, scope } = body as { role: "detect" | "fix"; scope: string };
-        return fixes.acknowledge(role, scope);
+        const { role, scope, provider, shape } = body as { role: "detect" | "fix"; scope: string; provider?: ProviderId | null; shape?: string };
+        return fixes.acknowledge(role, scope, { provider: provider ?? null, ...(shape === undefined ? {} : { shape }) });
       },
-      generateFix: ({ params, body }) => fixes.generate(params.key!, (body as { escalateFrom?: number | null }).escalateFrom ?? null),
+      generateFix: ({ params, body }) => {
+        const request = body as { escalateFrom?: number | null; member?: string | null };
+        return fixes.generate(params.key!, request.escalateFrom ?? null, request.member ?? null);
+      },
       fixes: ({ query }) => fixes.list(query.tripup ?? null),
       fix: ({ params }) => fixes.get(idParam(params.id)),
       applyFix: ({ params }) => fixes.apply(idParam(params.id)),
@@ -123,7 +131,7 @@ export async function startCore(paths: CorePaths, options: CoreOptions = {}): Pr
         return updated;
       },
     };
-    const server = createApiServer(token, handlers);
+    const server = createApiServer(token, handlers, options.allowedOrigins ?? DEFAULT_ALLOWED_ORIGINS);
     broadcast = server.broadcast;
     const port = await server.listen();
     cleanups.push(() => server.close());

@@ -131,15 +131,22 @@ describe("touches", () => {
       ev("exec", {}, { command: "cat .claude/skills/deploy/SKILL.md | head", cwd: WORKTREE }),
       ev("search", { path: demoDir }),
     ];
-    const touched = detectSession(session(events), index, env).touches.map((t) => [t.eventId, t.documentId]);
+    const touched = detectSession(session(events), index, env).touches.map((t) => [t.eventId, t.documentId, t.direct]);
+    // Direct: the event is about the document itself (its path, or a load of its skill). Commands and
+    // other paths in the skill only touch the skill.
     expect(touched).toEqual([
-      [events[0]!.id, AGENTS.id],
-      [events[1]!.id, SKILL.id],
-      [events[2]!.id, PLUGIN.id],
-      [events[3]!.id, SKILL.id],
-      [events[4]!.id, PROJECT_SKILL.id],
-      [events[5]!.id, SKILL.id],
+      [events[0]!.id, AGENTS.id, true],
+      [events[1]!.id, SKILL.id, true],
+      [events[2]!.id, PLUGIN.id, true],
+      [events[3]!.id, SKILL.id, false],
+      [events[4]!.id, PROJECT_SKILL.id, false],
+      [events[5]!.id, SKILL.id, false],
     ]);
+  });
+
+  it("credits a read of a missing file in a skill to the skill, not as a read of its SKILL.md", () => {
+    const missing = { ...read(`${demoDir}/references/gone.md`), evidence: "missing" as const };
+    expect(detectSession(session([missing]), index, env).touches).toEqual([{ eventId: missing.id, documentId: SKILL.id, direct: false }]);
   });
 });
 
@@ -154,11 +161,16 @@ describe("unused_skill", () => {
     ...overrides,
   });
 
-  it("fires for an untouched user skill installed for the whole window with 20+ sessions in scope", () => {
+  it("fires for untouched user skills installed for the whole window with 20+ sessions in scope, one roll-up per scope", () => {
     const findings = unusedSkillFindings(index, input());
-    expect(findings.filter((f) => f.applicable).map((f) => [f.subject, f.scopeProjectId])).toEqual([
-      [demoDir, null],
-      [".claude/skills/deploy", 7],
+    expect(findings.filter((f) => f.applicable).map((f) => [f.subject, f.scopeProjectId, f.title, f.data])).toEqual([
+      ["unused-skills", null, "Skill demo unused in 20 sessions over 30 days", { members: [demoDir], skills: [{ member: demoDir, name: "demo", documentId: SKILL.id }], sessions: 20 }],
+      [
+        "unused-skills",
+        7,
+        "Skill deploy unused in 20 sessions over 30 days",
+        { members: [".claude/skills/deploy"], skills: [{ member: ".claude/skills/deploy", name: "deploy", documentId: PROJECT_SKILL.id }], sessions: 20 },
+      ],
     ]);
     // Plugins roll up into one non-applicable finding per source.
     expect(findings.filter((f) => !f.applicable)).toEqual([expect.objectContaining({ subject: "plugin:claude plugin market/cf", data: { members: ["wrangler"], sessions: 20 } })]);
@@ -170,7 +182,7 @@ describe("unused_skill", () => {
     // Installed exactly at the window start counts as installed for the whole window.
     expect(unusedSkillFindings(index, input({ installedAt: () => windowStart }))).toHaveLength(3);
     const touched = unusedSkillFindings(index, input({ touchedDocumentIds: new Set([REF.id]) }));
-    expect(touched.map((f) => f.subject)).not.toContain(demoDir);
+    expect(touched.flatMap((f) => (f.data as { members: string[] }).members)).not.toContain(demoDir);
   });
 });
 
@@ -189,7 +201,7 @@ describe("repeated_correction", () => {
 
   it("clusters rules by wording across sessions and needs two sessions; the oldest rule names the cluster", () => {
     const c = (sessionId: number, ts: string, rule: string, eventId = sessionId * 10): StoredCorrection => ({ sessionId, scopeProjectId: 7, eventId, ts, rule });
-    const findings = clusterCorrections([
+    const { findings } = clusterCorrections([
       c(2, "2026-12-02", "Always use pnpm instead of npm in this repo."),
       c(1, "2026-12-01", "Use pnpm, not npm."),
       c(1, "2026-12-01T01", "Use pnpm, not npm!", 11),
@@ -199,6 +211,29 @@ describe("repeated_correction", () => {
       [1, "Use pnpm, not npm.", [10, 11]],
       [2, "Use pnpm, not npm.", [20]],
     ]);
-    expect(clusterCorrections([c(1, "2026-12-01", "Use pnpm."), c(1, "2026-12-02", "Use pnpm.", 12)])).toEqual([]);
+    expect(clusterCorrections([c(1, "2026-12-01", "Use pnpm."), c(1, "2026-12-02", "Use pnpm.", 12)]).findings).toEqual([]);
+  });
+
+  it("keeps opposite rules apart: the stopwords drop the negation, polarity does not", () => {
+    const c = (sessionId: number, rule: string): StoredCorrection => ({ sessionId, scopeProjectId: 7, eventId: sessionId * 10, ts: `2026-12-0${sessionId}`, rule });
+    const { findings, created } = clusterCorrections([c(1, "Use npm to install packages."), c(2, "Don't use npm to install packages.")]);
+    expect(findings).toEqual([]);
+    expect(created.map((cluster) => [cluster.rule, cluster.negated])).toEqual([
+      ["Use npm to install packages.", false],
+      ["Don't use npm to install packages.", true],
+    ]);
+  });
+
+  it("keeps a cluster's key when an older session is classified after newer ones", () => {
+    const c = (sessionId: number, ts: string, rule: string): StoredCorrection => ({ sessionId, scopeProjectId: 7, eventId: sessionId * 10, ts, rule });
+    // Classification runs newest first: the 12-03 and 12-02 sessions are clustered first.
+    const first = clusterCorrections([c(3, "2026-12-03", "Always use pnpm instead of npm."), c(2, "2026-12-02", "Use pnpm instead of npm here.")]);
+    expect(first.findings.map((f) => f.subject)).toEqual(["Use pnpm instead of npm here.", "Use pnpm instead of npm here."]);
+    const stored = first.created.map((cluster, i) => ({ ...cluster, id: i + 1 }));
+    // Then the older 12-01 session arrives with its own wording; the stored cluster keeps its subject.
+    const second = clusterCorrections([c(3, "2026-12-03", "Always use pnpm instead of npm."), c(2, "2026-12-02", "Use pnpm instead of npm here."), c(1, "2026-12-01", "Use pnpm, not npm.")], stored);
+    expect(new Set(second.findings.map((f) => f.subject))).toEqual(new Set(["Use pnpm instead of npm here."]));
+    expect(second.findings).toHaveLength(3);
+    expect(second.created).toEqual([]);
   });
 });
