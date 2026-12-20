@@ -53,7 +53,8 @@ Data dir: `~/Library/Application Support/Tripup/`, overridable with `TRIPUP_DATA
 One core process owns every write, the watcher, and all background work.
 
 - On start the core takes `core.lock` in the data dir: a small SQLite file on which the owner holds a write transaction (`BEGIN IMMEDIATE`) for its whole life. The lock is a kernel file lock, so it is released when the owner exits or crashes; there is no stale lock to detect and no window where two processes both own it. The owner writes its pid to `core.pid` (for messages only). A second core fails to start with "another Tripup core is running (pid N)".
-- Once its HTTP server listens, the core writes `core.json` (`pid`, `port`, `token`, `startedAt`, `version`; mode 0600, written via temp file + rename) and removes both files on exit.
+- Once its HTTP server listens, the core writes `core.json` (`pid`, `port`, `token`, `startedAt`, `version`, `dataDir`; mode 0600, written via temp file + rename) and removes it on exit (only if it still holds this core's token).
+- `startCore(paths, options)` (`packages/core/src/core.ts`) is the one entry: lock, migrate, ingest worker, fix service, HTTP server, `core.json`; `close()` undoes it in reverse. `connectToCore(dataDir)` (`packages/core/src/client.ts`) reads `core.json`, checks the pid, and returns `createApiClient(...)` from `@tripup/contracts`, a typed client for every endpoint plus the SSE stream that runs wherever `fetch` does (CLI, Electron, browser).
 - Inside the core, ingest, catalog, project resolution, and detection run in one `worker_thread` with its own SQLite connection: the bulk writer. The main thread serves HTTP and owns the watcher; it only writes small rows (settings, fix proposals, applies) in short `BEGIN IMMEDIATE` transactions. Both connections use WAL and `busy_timeout = 5000`, so the main thread never waits on a long ingest transaction for more than one file's chunk.
 - The CLI and `tripup mcp` read `core.json`, check that the pid is alive, and call the HTTP API. With no core running, read commands open the database read-only; `scan` and `fix generate` start an in-process core (taking the lock) for the command's duration.
 - The Electron app starts the core in a `utilityProcess` and receives port and token over IPC.
@@ -217,23 +218,27 @@ Session documents: when a session's root exists at ingest, the worker hashes the
 
 Each detector is a versioned function `(session, events, catalog) → Finding[]` with an eligibility predicate that follow-up reuses. The catalog attributes findings to documents; it never makes them fire. Findings carry the detector version and are replaced per `(session, detector)` in one transaction; a version bump re-detects. Sessions are detected once idle 30 minutes (no new events) and again if new events arrive.
 
-A **touch** of a skill: a `skill_load` of it, a `<command-name>` slash command naming it, or a read, search, or exec whose path or command text contains a path under the skill's real directory.
+A **touch** of a skill: a `skill_load` of it, a `<command-name>` slash command naming it, or a read, search, or exec whose path or command text contains a path under the skill's real directory. Touches are stored per event in `document_touches` (replaced with the session's findings) and feed `unused_skill`, follow-up eligibility, and the Skills and docs view (reads and touches per document and section, by agent; agent skew is a column there).
 
 | Detector | Fires when | Eligible session |
 |---|---|---|
 | `read_past_end` | a read of a catalog document has `evidence = past_end`, or `evidence = empty` with `startLine > 1` | session read the document |
-| `missing_file` | a read of a path under a skill or doc folder has `evidence = missing` | session touched the skill |
-| `reread_loop` | 3+ exact reads of the same document range in one transcript, with no edit of that file, compaction, or user message between them | session read the document |
+| `missing_file` | a read of a path under a skill dir (not itself a catalog document) has `evidence = missing`; one trip-up per skill, the missing paths are its members | session touched the skill |
+| `reread_loop` | 3+ exact reads of the same document range in one transcript, with no edit of that file, compaction, or user message between them; reads that failed, and reads whose output is shared (one command reading several files) or redirected, do not count | session read the document |
 | `unused_skill` | a user-authored (not read-only) skill installed for the whole window (default 30 days) had zero touches while 20+ sessions ran in its scope; plugins get one rolled-up, non-applicable finding per plugin | n/a (scope-level); follow-up: any touch after apply |
-| `repeated_correction` | 2+ sessions in a scope have user corrections that classify to the same rule | session in the scope that performed the action the rule governs |
+| `repeated_correction` | 2+ sessions in a scope have user corrections that classify to the same rule | every session in the scope (no verdict, recurrence count only) |
 
-`repeated_correction` uses the model. Per session, the `user_message` events with their preceding agent actions go to the `detect` provider in one call, which returns `{ corrections: [{ messageEventId, rule, appliesTo: { tool, pattern } }] }`. Rules are clustered by normalized text plus token overlap; clusters with 2+ sessions become trip-ups. If a loaded document already states the rule, the trip-up says "rule loaded, then broken". Its follow-up reports a recurrence count with no verdict.
+Installed means the earlier of the SKILL.md birth time and Tripup's first observation of it. `unused_skill` is recomputed every pass, since its window moves with time.
 
-Trip-ups group findings by `(detector, scope, subject)`. Counts, first and last seen, and agents are computed by query; evidence is up to 10 event references with excerpts.
+`repeated_correction` uses the model. Typed user messages are prefiltered by wording (no, don't, instead, stop, we use, …); only those (up to 12 per session, 1,500 characters each) go to the `detect` provider, one call per session, each with up to 8 agent actions before it. Messages are labeled `m1…mN` in the prompt and the reply `{ corrections: [{ messageId, rule, appliesTo: { tool, pattern } }] }` is mapped back to message dedupe keys and stored in `corrections`. At most 20 sessions are classified per pass, newest first; a failure is recorded in `session_detections` with the raw output and retried after 6 hours. For a non-local provider nothing is sent for a project until its prompt has been shown and acknowledged (`GET /v1/detect-prompt`, `POST /v1/acks`). Rules are clustered per project, oldest first, each joining the first cluster whose founding rule has the same normalized tokens or a token Jaccard overlap of 0.5 or more; the founding rule is the subject, so the trip-up's key stays stable as corrections join. Clusters with 2+ sessions become trip-ups. If a loaded document already states the rule, the trip-up says "rule loaded, then broken".
+
+Per-session detection state is `session_detections(session, detector, version, last_event_at, error, raw_output)`: a session is re-detected when a version or its `last_event_at` differs. Per-session findings and touches are written in batches of 100 sessions, one transaction each.
+
+Trip-ups group findings by `(detector, scope, subject)`; the key is a hash of the three. Counts, first and last seen, agents, and the per-project breakdown of global trip-ups are computed by query; evidence is up to 10 events with excerpts (`events.result_excerpt`, the first lines of the tool result).
 
 ## Fixes
 
-The `fix` provider receives the trip-up, evidence excerpts, the current content of the target documents, and the fix ladder (doc edit, skill edit, skill description, remove reference, hook, lint rule, architecture). Output schema:
+The `fix` provider receives the trip-up, evidence excerpts, the current content of the target documents, and the fix ladder (doc edit, skill edit, skill description, remove reference, hook, lint rule, architecture). Before the first prompt for a scope goes to a non-local provider, the API shows the exact prompt (`GET /v1/tripups/:key/fix-prompt`) and generation refuses with `ack_required` until `POST /v1/acks` records the acknowledgement for that (role, scope, provider). Output schema (validated form; the provider is asked for one shape with every property required, `edits` plus a nullable `newContent`, since Codex and Ollama structured output allow no unions, and it is normalized to this):
 
 ```ts
 {
@@ -249,10 +254,10 @@ The `fix` provider receives the trip-up, evidence excerpts, the current content 
 
 Validation and apply rules:
 
-- Targets are existing catalog documents, or new files under a user-authored skill dir, checked after realpath. Read-only documents (plugin caches, `~/.claude/skills/synced`) show the finding with no apply.
-- Each `oldText` must match exactly once in the file's current content.
+- Paths must be absolute. Targets are existing catalog documents in the trip-up's scope, or new files under a user-authored skill dir in that scope, checked after realpath (a new file's nearest existing ancestor is realpath'd). Read-only documents (plugin caches, `~/.claude/skills/synced`) show the finding with no apply. A file may appear once per proposal.
+- Each `oldText` must match exactly once in the file's current content, and edits must not overlap.
 - v1 applies `doc_edit`, `skill_edit`, `skill_description`, `remove_reference`. `hook` and `lint_rule` are shown as text only.
-- The proposal stores each target's content hash at generation time; apply refuses when a file changed since.
+- The proposal stores each target's content hash at generation time (null for new files) and a unified diff per file for display; apply refuses when a file changed since (or a new file now exists). A failed generation keeps the error and the provider's raw output on the row.
 - Apply writes each file atomically (temp file + rename) after storing its previous content under `backups/`. A multi-file apply that fails part way restores the files already written. Revert restores the stored content under the same hash check.
 - The CLI's `fix apply` and `fix revert` require TTY confirmation. Nothing is committed to git.
 
@@ -272,13 +277,13 @@ Computed from findings by query, never from stored counters.
 
 ## Providers
 
-One interface: `status()` (installed, signed in, version), `models()`, `generate({ prompt, schema, model, effort })` → zod-validated JSON. Every CLI call runs in the fixed `<dataDir>/provider-run` directory (Claude creates a `~/.claude/projects` entry per cwd; one fixed dir keeps that to one, and ingest ignores sessions there).
+One interface: `status()` (installed, signed in, version), `models()`, `generate({ prompt, schema, model, effort })` → zod-validated JSON. The JSON Schema comes from zod without its `$schema` key (Claude's `--json-schema` validator rejects draft 2020-12). Every CLI call runs in the fixed `<dataDir>/provider-run` directory, in its own process group so a timeout kills everything it started. With these flags neither CLI writes a transcript (Claude still creates one empty `~/.claude/projects/<run dir>/memory` folder); should one appear, ingest marks sessions whose cwd is inside the run dir `ignored`.
 
-- **Claude Code**: `claude auth status --json`; generate with `claude -p --output-format json --json-schema <schema> --model <m> --tools "" --no-session-persistence --disable-slash-commands --strict-mcp-config`, prompt on stdin. Classification calls (`detect`) add `--setting-sources ""` so user hooks and instructions cannot steer them.
-- **Codex**: `codex login status`; generate with `codex exec --ephemeral -s read-only --skip-git-repo-check --model <m> --output-schema <file> --output-last-message <file> -` with hooks and MCP servers disabled via `--config`.
-- **Ollama**: `GET http://localhost:11434/v1/models`, `POST /v1/chat/completions` with `response_format: json_schema`.
+- **Claude Code**: `claude --version`, `claude auth status --json`; generate with `claude -p --output-format json --json-schema <schema> --model <m> --effort <e> --settings '{"disableAllHooks":true}' --tools "" --no-session-persistence --disable-slash-commands --strict-mcp-config --permission-mode dontAsk`, prompt on stdin, `structured_output` read from the result. Classification calls (`detect`) add `--setting-sources ""` so user settings and instructions cannot steer them. Models are the CLI's aliases (sonnet, opus, fable, haiku); defaults sonnet for `fix`, haiku for `detect`.
+- **Codex**: `codex --version`, `codex login status`; generate with `codex exec --config features.{connectors,plugins,apps}=false <every enabled server from codex mcp list --json turned off with --config mcp_servers…enabled=false> --ephemeral --skip-git-repo-check -s read-only --model <m> --config model_reasoning_effort=<e> --config features.codex_hooks=false --config features.hooks=false --output-schema <file> --output-last-message <file> -`. If the MCP list cannot be read the call fails rather than run with servers on. Models come from `~/.codex/models_cache.json`.
+- **Ollama**: `GET http://localhost:11434/api/version`, `/v1/models`, `POST /v1/chat/completions` with `response_format: json_schema`.
 
-Two roles, each with its own provider and model: `detect` (default Ollama if running, else none, which disables `repeated_correction`) and `fix` (default the first signed-in CLI). Timeouts, one retry, and the raw output stored on failure.
+Two roles, each with its own provider and model: `detect` (default Ollama if running, else none, which disables `repeated_correction`) and `fix` (default the first signed-in CLI). Timeouts 120 s (`detect`) and 300 s (`fix`), one retry on any failure including a reply that does not match the schema, and the last raw output stored on failure. Settings (`detect`, `fix`, `effort`, `followupWindowDays`, `sources`) persist in `settings(key, value)` over these defaults; provider status is cached for a minute.
 
 ## Database
 
@@ -312,12 +317,51 @@ session_documents(session_id → sessions, document_id → documents, hash, capt
 
 Indexes: `events(session_id, ts)`, `events(call_id)`, `events(kind, path)`, `sessions(project_id)`, `source_files(session_id)`.
 
-Later phases add, in new migrations: `findings(session_id, detector, detector_version, subject, document_id, event_ids, …)` replaced per `(session, detector)`; `fix_proposals(id, tripup_key, status, error, kind, changes, base_hashes, prompt, raw_output, …)`; `applies(id, proposal_id, applied_at, reverted_at, backups, applied_hashes)`; `settings(key, value)`.
+Phase-2 tables (migration 3, which also adds `events.result_excerpt`):
+
+```sql
+settings(key PRIMARY KEY, value (JSON))
+session_detections(session_id → sessions, detector, version, last_event_at, detected_at, error, raw_output,
+                   PRIMARY KEY(session_id, detector))
+document_touches(session_id → sessions, event_id → events ON DELETE CASCADE, document_id → documents,
+                 PRIMARY KEY(event_id, document_id))
+findings(id, session_id → sessions (NULL for scope-level), detector, detector_version, tripup_key,
+         scope_project_id → projects (NULL = global), subject, title, document_id → documents,
+         applicable, event_ids (JSON), first_ts, last_ts, data (JSON: members, rules, …))
+corrections(session_id → sessions, message_key, rule, applies_tool, applies_pattern,
+            PRIMARY KEY(session_id, message_key, rule))
+fix_proposals(id, tripup_key, detector, scope_project_id, subject, status ('generating'|'ready'|'failed'|'applied'|'reverted'),
+              error, provider, model, kind, summary, rationale, changes (JSON), base_hashes (JSON path → hash),
+              diffs (JSON), prompt, raw_output, escalated_from → fix_proposals, created_at, updated_at)
+applies(id, proposal_id → fix_proposals, applied_at, reverted_at,
+        files (JSON: path, newFile, backup, baseHash, appliedHash))
+prompt_acks(role, scope_key, provider, acknowledged_at, PRIMARY KEY(role, scope_key, provider))
+```
 
 ## API, app, CLI
 
-- The core serves HTTP on `127.0.0.1` on a random port with a per-launch bearer token. JSON endpoints mirror the CLI commands; `/events` is an SSE stream of changes for the UI.
-- Every CLI and API JSON response is an envelope `{ schemaVersion: 1, ok: true, data } | { schemaVersion: 1, ok: false, error: { code, message } }` (`packages/contracts/src/envelope.ts`).
+- The core serves HTTP on `127.0.0.1` on a random port with a per-launch bearer token (`Authorization: Bearer <token>`, compared in constant time; `/v1/events` also accepts `?token=` for `EventSource`). JSON endpoints mirror the CLI commands; the route table (method, path, query, body, and response schemas) is `API` in `packages/contracts/src/api.ts`, which both the server and `createApiClient` use:
+
+  | Endpoint | |
+  |---|---|
+  | `GET /v1/status` | version, pid, data dir, sweep state and last stats, counts |
+  | `POST /v1/scan` | run a sweep now (coalesces with a running one); returns its stats |
+  | `GET /v1/scopes` | global plus projects, with trip-up counts |
+  | `GET /v1/tripups?scope=global\|project:<id>` | trip-ups, optionally one scope |
+  | `GET /v1/tripups/:key` | detail: explanation, evidence (≤ 10), per-project breakdown, members, rule-loaded-in |
+  | `GET /v1/usage?scope=` | Skills and docs: reads and touches per document and section, by agent |
+  | `GET /v1/tripups/:key/fix-prompt?escalateFrom=` | the exact fix prompt, provider, model, and whether it is acknowledged |
+  | `GET /v1/detect-prompt?scope=project:<id>` | a sample classification prompt for a project |
+  | `POST /v1/acks` `{ role, scope }` | acknowledge sending prompts of a role for a scope to the current provider |
+  | `POST /v1/tripups/:key/fixes` `{ escalateFrom }` | start generating; returns the `generating` proposal, progress as `fix_updated` events |
+  | `GET /v1/fixes?tripup=`, `GET /v1/fixes/:id` | proposals with state, diffs, error, raw output |
+  | `POST /v1/fixes/:id/apply`, `POST /v1/fixes/:id/revert` | apply or revert under the hash checks |
+  | `GET /v1/followups?scope=`, `GET /v1/followups/:id` | follow-ups by proposal; detail adds the session squares |
+  | `GET /v1/providers`, `GET /v1/providers/:id/models` | status (refreshed) and models |
+  | `GET /v1/settings`, `PUT /v1/settings` | effective settings; a partial patch |
+  | `GET /v1/events` | SSE: `sweep_started`, `sweep_progress`, `sweep_done`, `sweep_failed`, `fix_updated`, `settings_updated` |
+
+- Every CLI and API JSON response is an envelope `{ schemaVersion: 1, ok: true, data } | { schemaVersion: 1, ok: false, error: { code, message } }` (`envelope()` in `packages/contracts/src/api.ts`). Error codes map to HTTP statuses: `bad_request` 400, `unauthorized` 401, `not_found` 404, `conflict` 409 (apply/revert refused, generation already running), `ack_required` 428, `provider_failed` 502, `core_unavailable` 503, `internal` 500.
 - `tripup` CLI: `status`, `scan`, `scopes`, `tripups [--scope]`, `tripup show <id>`, `fix generate|show|apply|revert <id>`, `followups`, `providers`, `settings get|set`, `mcp`. Every command takes `--json`.
 - `tripup mcp`: tools `list_scopes`, `list_tripups`, `get_tripup`, `list_followups`, `skill_usage`, and `propose_fix` (generation only; applying stays a human action in the app or CLI).
 
@@ -333,4 +377,5 @@ Toolbar with scope picker (All projects · global skills, then projects) and the
 - Detectors and follow-up verdicts: table tests on synthetic sessions, including boundary cases (range ends exactly at the last line, document changed mid-window, fix not yet merged).
 - Fix apply and revert: hash conflict refusal, `oldText` not unique, atomic write, rollback, path escape and read-only rejection.
 - Providers: command construction tested; real calls behind an opt-in env var.
-- Real data: `pnpm --filter @tripup/core ingest:real` ingests this Mac's logs into a temp data dir and prints counts, timings, and where `past_end` evidence lands.
+- Real data: `pnpm --filter @tripup/core ingest:real` ingests this Mac's logs into a temp data dir and prints counts, timings, and where `past_end` evidence lands. `pnpm --filter @tripup/core tripups:real [--keep] [--data-dir d] [--evidence]` starts the core on a temp data dir, scans, and prints the trip-ups by detector and scope through the HTTP API.
+- Live providers: `TRIPUP_LIVE_PROVIDERS=1 pnpm test` adds one real `claude` and one real `codex` generation.
