@@ -1,5 +1,5 @@
 import type { ParseArgsOptionsConfig } from "node:util";
-import { ProviderId, ProviderRole, scopeKey, type ApiClient, type Settings, type SettingsPatch } from "@tripup/contracts";
+import { ApiError, ProviderId, ProviderRole, scopeKey, type ApiClient, type PromptPreview, type Settings, type SettingsPatch } from "@tripup/contracts";
 import { acquireCore, connectToCore, CoreLockedError, type Core } from "@tripup/core";
 import { coreOptionsFor, LOCK_WAIT_MS, viaNote, withCore } from "./connection.ts";
 import { CliError, usageError, type Context } from "./context.ts";
@@ -133,9 +133,9 @@ export const COMMANDS: Command[] = [
   },
   {
     path: ["fix", "generate"],
-    args: "<tripup> [--escalate-from <fix id>] [--wait]",
-    summary: "Generate a fix with the fix provider (never applies it)",
-    options: { "escalate-from": { type: "string" }, wait: { type: "boolean" } },
+    args: "<tripup> [--member <skill dir>] [--escalate-from <fix id>] [--wait]",
+    summary: "Generate a fix with the fix provider (never applies it); a roll-up of skills is fixed one --member at a time",
+    options: { "escalate-from": { type: "string" }, member: { type: "string" }, wait: { type: "boolean" } },
     arity: [1, 1],
     run: (ctx, args) => {
       const escalateFrom = str(args, "escalate-from") === undefined ? undefined : parseId(str(args, "escalate-from"), "--escalate-from");
@@ -143,7 +143,7 @@ export const COMMANDS: Command[] = [
       // Without --wait the generation outlives this command, so only a running core can hold it.
       return withCore(ctx, wait ? "any" : "running", async ({ client, via }) => {
         const tripup = await client.tripup(await resolveTripupKey(client, args.positionals[0]!));
-        const started = await client.generateFix(tripup.key, escalateFrom).catch((error: unknown) => {
+        const started = await client.generateFix(tripup.key, escalateFrom, str(args, "member")).catch((error: unknown) => {
           throw ackHint(error, tripup.scope);
         });
         const model = `${started.provider}${started.model ? ` (${started.model})` : ""}`;
@@ -283,16 +283,21 @@ export const COMMANDS: Command[] = [
   },
   {
     path: ["ack"],
-    args: "<detect|fix> <scope> [--tripup <key>]",
+    args: "<detect|fix> <scope> [--tripup <key>] [--member <skill dir>]",
     summary: "Show the exact prompt a provider will get for a scope, and acknowledge sending it",
-    options: { tripup: { type: "string" } },
+    options: { tripup: { type: "string" }, member: { type: "string" } },
     arity: [2, 2],
     run: (ctx, args) => {
       const role = ProviderRole.safeParse(args.positionals[0]);
       if (!role.success) throw usageError("role must be detect or fix");
+      // Refuse before reaching the core: only a person at a terminal acknowledges.
+      requireTerminal(ctx, args, "ack");
       return withCore(ctx, "any", async ({ client }) => {
         const scope = (await resolveScope(client, args.positionals[1]))!;
-        const preview = role.data === "detect" ? await client.detectPrompt(scope) : await client.fixPrompt(await sampleTripup(client, scope, str(args, "tripup")));
+        const preview =
+          role.data === "detect"
+            ? await client.detectPrompt(scope)
+            : await sampleFixPrompt(client, scope, str(args, "tripup"), str(args, "member"));
         if (!preview.provider) throw new CliError("conflict", `no ${role.data} provider is set or signed in (see tripup providers)`);
         const header = `${role.data} prompt for ${scope} → ${preview.provider}${preview.model ? ` (${preview.model})` : ""}${preview.local ? ", runs on this Mac" : ", sent to the provider's servers"}`;
         if (preview.acknowledged) return { data: preview, human: `${header}\nAlready acknowledged${preview.local ? " (local providers need none)" : ""}.` };
@@ -303,7 +308,8 @@ export const COMMANDS: Command[] = [
           `Send ${role.data} prompts like this for ${scope} to ${preview.provider}?`,
           () => `${header}\n${"─".repeat(60)}\n${preview.prompt}\n${"─".repeat(60)}`,
         );
-        const ack = await client.acknowledge(role.data, scope);
+        // Bound to what was shown: refused if the provider or prompt shape changed since.
+        const ack = await client.acknowledge(role.data, scope, { provider: preview.provider, shape: preview.shape });
         return { data: ack, human: `Acknowledged: ${role.data} prompts for ${scope} may go to ${ack.provider}.` };
       });
     },
@@ -344,17 +350,31 @@ async function applyOrRevert(ctx: Context, args: Args, action: "apply" | "revert
   });
 }
 
-/** The fix prompt is per trip-up; `ack fix <scope>` previews the given one or the scope's first fixable one. */
-async function sampleTripup(client: ApiClient, scope: string, key: string | undefined): Promise<string> {
+/**
+ * The fix prompt is per trip-up (and per member for a roll-up fixed one skill at a time): `ack fix
+ * <scope>` previews the given trip-up or the scope's first fixable one, and for a roll-up the given
+ * member or the first that can be fixed on its own.
+ */
+async function sampleFixPrompt(client: ApiClient, scope: string, key: string | undefined, member: string | undefined): Promise<PromptPreview> {
+  let tripup;
   if (key) {
     const resolved = await resolveTripupKey(client, key);
-    const tripup = await client.tripup(resolved);
+    tripup = await client.tripup(resolved);
     if (scopeKey(tripup.scope) !== scope) throw usageError(`trip-up ${shortKey(resolved)} is in ${scopeKey(tripup.scope)}, not ${scope}`);
-    return resolved;
+  } else {
+    const first = (await client.tripups(scope)).find((t) => t.applicable);
+    if (!first) throw new CliError("not_found", `no fixable trip-up in ${scope} to preview a fix prompt with`);
+    tripup = await client.tripup(first.key);
   }
-  const first = (await client.tripups(scope)).find((tripup) => tripup.applicable);
-  if (!first) throw new CliError("not_found", `no fixable trip-up in ${scope} to preview a fix prompt with`);
-  return first.key;
+  if (member !== undefined || !tripup.fixPerMember) return client.fixPrompt(tripup.key, undefined, member);
+  for (const candidate of tripup.members) {
+    try {
+      return await client.fixPrompt(tripup.key, undefined, candidate);
+    } catch (error) {
+      if (!(error instanceof ApiError && error.code === "bad_request")) throw error;
+    }
+  }
+  throw new CliError("not_found", `no member of trip-up ${shortKey(tripup.key)} can be fixed on its own`);
 }
 
 async function serve(ctx: Context, args: Args): Promise<null> {

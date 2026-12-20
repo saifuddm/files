@@ -7,6 +7,7 @@ import { z } from "zod";
 import { run } from "../src/cli.ts";
 import type { Context } from "../src/context.ts";
 import { fakeProvider, fakeProviders, fixture, gitRepo, tempDir, write } from "../../../packages/core/test/helpers.ts";
+import { DatabaseSync } from "node:sqlite";
 
 const SKILL_TEXT = Array.from({ length: 12 }, (_, i) => (i === 0 ? "# Demo" : `line ${i + 1}`)).join("\n") + "\n";
 
@@ -217,6 +218,100 @@ describe("fixes from the CLI", () => {
       const status = await t.cli("status");
       expect(status.stderr).toBe("");
       expect(status.stdout).toContain(`pid ${process.pid}`);
+    } finally {
+      await core.close();
+    }
+  });
+
+  it("refuses ack without a terminal before reaching the core, even when nothing is left to acknowledge", async () => {
+    const t = testContext();
+    await t.json("scan");
+    // No core runs: none is started just to say "already acknowledged".
+    const human = await t.cli("ack", "fix", "global");
+    expect(human.code).toBe(1);
+    expect(human.stderr).toMatch(/ack needs a person to confirm at an interactive terminal/);
+    expect(human.stderr).not.toMatch(/No Tripup core is running/);
+    const core = await t.startRunningCore();
+    try {
+      const api = createApiClient({ baseUrl: core.url, token: core.info.token });
+      await api.updateSettings({ fix: { provider: "claude", model: "sonnet" } });
+      const key = (await api.tripups())[0]!.key;
+      await api.acknowledge("fix", "global", await api.fixPrompt(key));
+      const json = await t.json("ack", "fix", "global");
+      expect(json.code).toBe(1);
+      expect(json.body.error).toMatchObject({ code: "conflict", message: expect.stringMatching(/interactive terminal/) });
+    } finally {
+      await core.close();
+    }
+  });
+
+  it("acknowledges only the provider it showed, even if another preview for a new provider came in meanwhile", async () => {
+    const t = testContext();
+    await t.json("scan");
+    const codex = fakeProvider("codex", []);
+    const core = await startCore(
+      { home: t.home, dataDir: t.dataDir },
+      { watch: false, intervalMs: 0, initialSweep: false, classify: false, providers: fakeProviders({ claude: t.claude, codex }) },
+    );
+    try {
+      const api = createApiClient({ baseUrl: core.url, token: core.info.token });
+      await api.updateSettings({ fix: { provider: "claude", model: null } });
+      const key = (await api.tripups())[0]!.key;
+      t.ctx.io.interactive = true;
+      // While the person reads the claude prompt, the app switches to codex and previews again.
+      t.ctx.io.confirm = async () => {
+        await api.updateSettings({ fix: { provider: "codex", model: null } });
+        await api.fixPrompt(key);
+        return true;
+      };
+      const ack = await t.cli("ack", "fix", "global");
+      expect(ack.stdout).toContain("→ claude");
+      expect(ack.code).toBe(1);
+      expect(ack.stderr).toMatch(/changed since it was shown \(now codex\)/);
+      await expect(api.generateFix(key)).rejects.toMatchObject({ code: "ack_required" });
+      expect(codex.prompts).toEqual([]);
+    } finally {
+      await core.close();
+    }
+  });
+
+  it("acks and generates one member of a roll-up of skills at a time (--member)", async () => {
+    const t = testContext();
+    await t.json("scan");
+    // A roll-up of two unused skills, as the unused_skill detector writes it.
+    const db = new DatabaseSync(join(t.dataDir, "tripup.db"));
+    const doc = db.prepare("SELECT id, skill_dir FROM documents WHERE path = ?").get(t.skill) as { id: number; skill_dir: string };
+    const skills = [
+      { member: doc.skill_dir, name: "demo", documentId: doc.id },
+      { member: "/elsewhere/skills/other", name: "other", documentId: doc.id },
+    ];
+    db.prepare(
+      `INSERT INTO findings (session_id, detector, detector_version, tripup_key, scope_project_id, subject, title, document_id, applicable, event_ids, first_ts, last_ts, data)
+       VALUES (NULL, 'unused_skill', 2, 'rollup', NULL, 'unused-skills', '2 skills unused', NULL, 1, '[]', '2026-11-20', '2026-12-20', ?)`,
+    ).run(JSON.stringify({ members: skills.map((s) => s.member), skills, sessions: 25 }));
+    db.close();
+    const core = await t.startRunningCore();
+    try {
+      await createApiClient({ baseUrl: core.url, token: core.info.token }).updateSettings({ fix: { provider: "claude", model: "sonnet" } });
+      t.ctx.io.interactive = true;
+      t.ctx.io.confirm = async () => true;
+      // The default sample is a member that can be fixed on its own.
+      const ack = await t.cli("ack", "fix", "global", "--tripup", "rollup");
+      expect(ack.code).toBe(0);
+      expect(ack.stdout).toContain("Skill demo unused in 25 sessions");
+      // --member is the member previewed.
+      const wrong = await t.json("ack", "fix", "global", "--tripup", "rollup", "--member", "/not/a/member");
+      expect(wrong.code).toBe(1); // refused first: --json never acknowledges
+      const notMember = await t.cli("ack", "fix", "global", "--tripup", "rollup", "--member", "/not/a/member");
+      expect(notMember.code).toBe(2);
+      expect(notMember.stderr).toMatch(/is not a member of trip-up rollup/);
+
+      t.ctx.io.interactive = false;
+      expect((await t.json("fix", "generate", "rollup", "--wait")).body.error).toMatchObject({ code: "bad_request", message: expect.stringMatching(/fix one member at a time/) });
+      t.replies.push(fixReply(t.skill));
+      const generated = await t.json("fix", "generate", "rollup", "--member", doc.skill_dir, "--wait");
+      expect(generated.body.error).toBeUndefined();
+      expect(FixProposal.parse(generated.body.data)).toMatchObject({ status: "ready", member: doc.skill_dir });
     } finally {
       await core.close();
     }

@@ -130,13 +130,17 @@ export function createMcpServer(ctx: Context): McpServer {
       inputSchema: {
         key: z.string().min(4).describe("The trip-up key from list_tripups (or a unique prefix of at least 4 characters)."),
         escalateFrom: z.number().int().positive().optional().describe("A previous proposal for this trip-up that did not work."),
+        member: z
+          .string()
+          .optional()
+          .describe("For a trip-up that rolls up several skills (fixPerMember in get_tripup): the one member (from its members) to fix. Required for those; omit otherwise."),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
-    ({ key, escalateFrom }) =>
+    ({ key, escalateFrom, member }) =>
       call(async (client) => {
         const tripup = await client.tripup(await resolveTripupKey(client, key));
-        const started = await client.generateFix(tripup.key, escalateFrom).catch((error: unknown) => {
+        const started = await client.generateFix(tripup.key, escalateFrom, member).catch((error: unknown) => {
           throw ackHint(error, tripup.scope);
         });
         const fix = await waitForFix(client, started.id);

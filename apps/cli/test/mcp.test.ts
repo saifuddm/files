@@ -48,6 +48,12 @@ describe("tripup mcp", () => {
       const detail = await client.callTool({ name: "get_tripup", arguments: { key: body.tripups[0]!.key.slice(0, 6) } });
       expect(JSON.parse((detail.content as Array<{ text: string }>)[0]!.text)).toMatchObject({ detector: "read_past_end", evidence: [expect.objectContaining({ path: skill })] });
 
+      // propose_fix takes the roll-up member and passes it to the core (which checks it before any provider).
+      expect(Object.keys(tools.find((tool) => tool.name === "propose_fix")!.inputSchema.properties ?? {})).toEqual(["key", "escalateFrom", "member"]);
+      const member = await client.callTool({ name: "propose_fix", arguments: { key: body.tripups[0]!.key, member: "/not/a/member" } });
+      expect(member.isError).toBe(true);
+      expect((member.content as Array<{ text: string }>)[0]!.text).toMatch(/^bad_request: "\/not\/a\/member" is not a member/);
+
       const missing = await client.callTool({ name: "get_fix", arguments: { id: 99 } });
       expect(missing.isError).toBe(true);
       expect((missing.content as Array<{ text: string }>)[0]!.text).toMatch(/^not_found: /);
