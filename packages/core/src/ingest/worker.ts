@@ -1,0 +1,27 @@
+import { parentPort, workerData } from "node:worker_threads";
+import type { CorePaths } from "../paths.ts";
+import { Sweeper } from "./sweep.ts";
+import type { WorkerReply, WorkerRequest } from "./service.ts";
+
+/** Entry point of the ingest worker thread: runs sweeps one at a time on its own SQLite connection. */
+
+const port = parentPort!;
+const sweeper = new Sweeper(workerData as CorePaths);
+let queue = Promise.resolve();
+const reply = (message: WorkerReply) => port.postMessage(message);
+
+port.on("message", (message: WorkerRequest) => {
+  queue = queue.then(async () => {
+    if (message.type === "close") {
+      sweeper.close();
+      port.close();
+      return;
+    }
+    try {
+      const outcome = await sweeper.sweep((done, total) => reply({ type: "progress", id: message.id, done, total }));
+      reply({ type: "done", id: message.id, ...outcome });
+    } catch (error) {
+      reply({ type: "failed", id: message.id, message: error instanceof Error ? (error.stack ?? error.message) : String(error) });
+    }
+  });
+});

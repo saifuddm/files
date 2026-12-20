@@ -1,0 +1,161 @@
+import { watch, type FSWatcher } from "node:fs";
+import { Worker } from "node:worker_threads";
+import type { SweepStats } from "@tripup/contracts";
+import type { CorePaths } from "../paths.ts";
+import type { SweepOutcome, WatchPath } from "./sweep.ts";
+
+/**
+ * Main-thread side of ingest: owns the worker thread, the watcher, and the periodic sweep. The watcher
+ * and timer only decide when to sweep; the worker decides what to read. Requests during a running
+ * sweep coalesce into one follow-up sweep.
+ */
+
+export type WorkerRequest = { type: "sweep"; id: number } | { type: "close" };
+export type WorkerReply =
+  | ({ type: "done"; id: number } & SweepOutcome)
+  | { type: "failed"; id: number; message: string }
+  | { type: "progress"; id: number; done: number; total: number };
+
+export interface IngestOptions {
+  /** Follow source and document dirs with fs.watch. Default true. */
+  watch?: boolean;
+  /** Periodic sweep interval; 0 disables it. Default 5 minutes. */
+  intervalMs?: number;
+  debounceMs?: number;
+  onProgress?: (done: number, total: number) => void;
+  onSweep?: (stats: SweepStats) => void;
+  onError?: (message: string) => void;
+}
+
+export interface IngestService {
+  /** Runs a sweep (or joins the next one if a sweep is running) and resolves with its stats. */
+  sweep(): Promise<SweepStats>;
+  close(): Promise<void>;
+}
+
+interface Pending {
+  id: number;
+  promise: Promise<SweepStats>;
+  resolve: (stats: SweepStats) => void;
+  reject: (error: Error) => void;
+}
+
+export function startIngest(paths: CorePaths, options: IngestOptions = {}): IngestService {
+  const worker = new Worker(new URL("./worker.ts", import.meta.url), { workerData: paths });
+  const watchers = new Map<string, FSWatcher>();
+  let nextId = 1;
+  let running: Pending | null = null;
+  let queued: Pending | null = null;
+  let debounce: NodeJS.Timeout | undefined;
+  let closed = false;
+
+  const pending = (): Pending => {
+    let resolve!: (stats: SweepStats) => void;
+    let reject!: (error: Error) => void;
+    const promise = new Promise<SweepStats>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { id: nextId++, promise, resolve, reject };
+  };
+
+  const start = (job: Pending) => {
+    running = job;
+    worker.postMessage({ type: "sweep", id: job.id } satisfies WorkerRequest);
+  };
+
+  const finish = () => {
+    running = null;
+    if (queued && !closed) {
+      const next = queued;
+      queued = null;
+      start(next);
+    }
+  };
+
+  worker.on("message", (message: WorkerReply) => {
+    if (message.type === "progress") {
+      options.onProgress?.(message.done, message.total);
+      return;
+    }
+    const job = running;
+    if (!job || job.id !== message.id) return;
+    if (message.type === "done") {
+      if (options.watch !== false && !closed) syncWatchers(message.watchPaths);
+      options.onSweep?.(message.stats);
+      job.resolve(message.stats);
+    } else {
+      options.onError?.(message.message);
+      job.reject(new Error(message.message));
+    }
+    finish();
+  });
+  worker.on("error", (error) => {
+    options.onError?.(error.message);
+    running?.reject(error);
+    queued?.reject(error);
+    running = queued = null;
+  });
+
+  const sweep = (): Promise<SweepStats> => {
+    if (closed) return Promise.reject(new Error("ingest service is closed"));
+    if (!running) {
+      const job = pending();
+      start(job);
+      return job.promise;
+    }
+    queued ??= pending();
+    return queued.promise;
+  };
+
+  const background = () => {
+    sweep().catch(() => {}); // reported through onError
+  };
+
+  const syncWatchers = (paths: WatchPath[]) => {
+    const wanted = new Map(paths.map((watchPath) => [`${watchPath.recursive}:${watchPath.path}`, watchPath]));
+    for (const [key, watcher] of watchers) {
+      if (!wanted.has(key)) {
+        watcher.close();
+        watchers.delete(key);
+      }
+    }
+    for (const [key, watchPath] of wanted) {
+      if (watchers.has(key)) continue;
+      try {
+        const watcher = watch(watchPath.path, { recursive: watchPath.recursive, persistent: false }, () => {
+          clearTimeout(debounce);
+          debounce = setTimeout(background, options.debounceMs ?? 2000);
+        });
+        watcher.on("error", () => {
+          watcher.close();
+          watchers.delete(key); // re-added after the next sweep if the path still exists
+        });
+        watchers.set(key, watcher);
+      } catch {
+        // Not watchable right now (removed, permissions); the periodic sweep still covers it.
+      }
+    }
+  };
+
+  const intervalMs = options.intervalMs ?? 5 * 60 * 1000;
+  const timer = intervalMs > 0 ? setInterval(background, intervalMs) : undefined;
+  timer?.unref();
+
+  return {
+    sweep,
+    async close() {
+      if (closed) return;
+      closed = true;
+      clearInterval(timer);
+      clearTimeout(debounce);
+      for (const watcher of watchers.values()) watcher.close();
+      queued?.reject(new Error("ingest service is closed"));
+      queued = null;
+      await running?.promise.catch(() => {});
+      const exited = new Promise((resolve) => worker.once("exit", resolve));
+      worker.postMessage({ type: "close" } satisfies WorkerRequest);
+      await exited;
+    },
+  };
+}

@@ -58,7 +58,7 @@ One core process owns every write, the watcher, and all background work.
 - The CLI and `tripup mcp` read `core.json`, check that the pid is alive, and call the HTTP API. With no core running, read commands open the database read-only; `scan` and `fix generate` start an in-process core (taking the lock) for the command's duration.
 - The Electron app starts the core in a `utilityProcess` and receives port and token over IPC.
 
-There is no jobs table for ingest, catalog, or detection. Pending work is derived: a source file whose size, mtime, inode, or parser version differs from what `source_files` recorded, a session whose project is unresolved, a session whose findings were computed by an older detector version. A sweep recomputes all of it. The watcher (`fs.watch` recursive, debounced 2 s) and a periodic sweep (every 5 minutes) only decide when to sweep; requests during a running sweep coalesce into one follow-up sweep. Fix generation state (`generating | ready | failed` + error) lives on the proposal row.
+There is no jobs table for ingest, catalog, or detection. Pending work is derived: a source file whose size, mtime, inode, or parser version differs from what `source_files` recorded, a session whose project is unresolved, a session whose findings were computed by an older detector version. A sweep recomputes all of it. The watcher (`fs.watch` recursive, debounced 2 s) and a periodic sweep (every 5 minutes) only decide when to sweep; requests during a running sweep coalesce into one follow-up sweep. The periodic sweep also covers anything the watcher misses (FSEvents reports nothing for a moment after a watcher starts, and watchers are re-registered after each sweep as projects appear). Fix generation state (`generating | ready | failed` + error) lives on the proposal row.
 
 Partial failure is normal: a corrupt line is skipped and counted in `source_files.parse_errors`; a file that throws records `source_files.error` and the sweep continues with the next file; an unresolved project leaves the session `unassigned` and is retried next sweep.
 
@@ -109,10 +109,10 @@ Ingest identity rules (all agents):
 
 `~/.codex/sessions/**/*.jsonl{,.zst}` and `~/.codex/archived_sessions/*.jsonl{,.zst}` (flat). `.zst` files are decompressed as a stream with `node:zlib`; they are never appended to, so a size or mtime change re-reads them from the start.
 
-- The first `session_meta` of a file names the transcript: `payload.id`, `cwd`, `git.repository_url`. A transcript with `parent_thread_id` (`thread_source: "subagent"`) belongs to the parent's session as a `subagent` transcript; otherwise the session is keyed by `payload.id`. `thread_source: "guardian_review"` transcripts are subagent transcripts too.
-- Commands: `event_msg` `item_completed` items of type `CommandExecution` carry the argv (`["/bin/zsh","-lc",cmd]`), `cwd` (a `file://` URL), `exit_code`, and `aggregated_output`. They are the source of `exec` events and the shell parser's reads and searches, with the result applied immediately. Files written by Codex versions that do not log these items (8% of files here) fall back to the `exec` custom tool call: its JavaScript source is scanned for `tools.exec_command({...})` calls whose `cmd` (and `workdir`) are string literals; anything else is an unparsed `exec`. Results come from the matching `custom_tool_call_output` by `call_id`. A file that starts logging `CommandExecution` items after its fallback events were stored is re-read from the start in command-item mode. Direct `function_call` `exec_command` calls (older format) are handled like literal fallback calls.
-- `FileChange` items and `apply_patch` calls → `edit`. `ContextCompaction` items and `compacted` records → `compaction`. `task_complete` → `assistant_end`.
-- User text comes from `item_completed` `UserMessage` items (and the older `event_msg` `user_message`), never from `response_item` user messages, which carry injected context (AGENTS.md, environment). A `<skill>` block injected into a user message → `skill_load` (`via: "codex_skill"`).
+- The first `session_meta` of a file names the transcript: `payload.id`, `cwd`, `git.repository_url`. A transcript with `parent_thread_id` (`thread_source: "subagent"`) belongs to the parent's session as a `subagent` transcript; otherwise the session is keyed by `payload.id`. `thread_source: "guardian_review"` transcripts are subagent transcripts too. A subagent transcript replays the parent's history up to `subagent_history_start_ordinal`: those records are marked replay (the parent's copy wins) and keep the parent's user-message rules. Claude records with `forkedFrom` are replays in the same way.
+- Commands: `event_msg` `item_completed` items of type `CommandExecution` carry the argv (`["/bin/zsh","-lc",cmd]`), `cwd` (a `file://` URL), `exit_code`, and `aggregated_output`. They are the source of `exec` events and the shell parser's reads and searches, with the result applied immediately. Files written by Codex versions that do not log these items (8% of files here) fall back to the `exec` custom tool call: its JavaScript source is scanned for `tools.exec_command({...})` calls whose `cmd` (and `workdir`) are string literals; anything else is an unparsed `exec`. Results come from the matching `custom_tool_call_output` by `call_id`. The decision is per file, because a long-running command's `CommandExecution` item can arrive after the `exec` output: a file is read in fallback mode until its first `CommandExecution` item, and if fallback events were already stored, the file is re-read from the start in command-item mode (the first item usually comes within the first few calls, so the re-read is short). Direct `function_call` `exec_command`/`shell` calls (older format) are handled like literal fallback calls.
+- `FileChange` items → `edit` (in fallback mode, `apply_patch` custom tool calls instead). `compacted` records → `compaction` (the matching `ContextCompaction` item is not counted twice). `task_complete` → `assistant_end`. A JavaScript `exec` script that fails ("Script failed") → `tool_error`; command items record their exit code on the `exec` event instead.
+- User text comes from `item_completed` `UserMessage` items, never from `response_item` user messages, which carry injected context (AGENTS.md, environment). A `<skill>` block injected into a `response_item` user message → `skill_load` (`via: "codex_skill"`).
 - `function_call` items such as `delegate_task`, `wait`, `send_message` are orchestration and produce no events.
 
 ### Antigravity (best effort)
@@ -140,7 +140,7 @@ Exact forms (ranged reads):
 | `nl -ba f \| sed -n 'a,bp'`, `cat -n f \| sed -n 'a,bp'` | lines a..b |
 | `rg …`/`grep …` | a `search` per path operand (cwd when none) |
 
-A command naming several files yields one event per file, each with `rangeShared: true`. A segment with variables, command substitution, globs, brace expansion, heredocs, unknown flags, or extra pipeline stages is not fully parsed: its literal path operands become range-less touches (`exact: false`) and the `exec` event is marked `parsed: false`. Range-based detectors use exact reads only.
+A command naming several files yields one event per file. `rangeShared` marks a read whose output is not its own: the command produced several reads (several files or several ranges) or ran other commands that print. A segment with variables, command substitution, globs, brace expansion, heredocs, unknown flags, or extra pipeline stages is not fully parsed: its literal path operands become range-less touches (`exact: false`) and the `exec` event is marked `parsed: false`. Range-based detectors use exact reads only.
 
 ### Normalized events
 
@@ -158,14 +158,15 @@ Shapes are defined in `packages/contracts/src/events.ts`. Every event has `kind`
 | `assistant_end` | — |
 | `compaction` | — |
 
-Read evidence (`evidence`), derived from the tool result:
+Read evidence (`evidence`), derived from the tool result, first match wins:
 
 - `past_end`: the Read tool's "shorter than the provided offset" warning, or a Read result with `numLines = 0` and `startLine > totalLines`.
-- `empty`: an exact single-file ranged shell read (not `rangeShared`) whose command succeeded with empty output.
-- `missing`: "No such file or directory" naming the path, or the Read tool's "File does not exist".
+- `missing`: "No such file or directory" on a line naming the file, or the Read tool's "File does not exist".
+- `error`: any other error result (failed command, denied tool call).
+- `empty`: an exact read whose output is its own (not `rangeShared`) and whose command succeeded with zero output lines.
 - `ok`: anything else with a result. `null` until the result arrives.
 
-`resultLines` is the number of lines the read returned (Read's `numLines`; output lines for a single-read shell command), null when the output was shared by several reads.
+`resultLines` is the number of lines the read returned: Read's `numLines` (or its numbered lines), the stdout lines of a Bash command (Claude appends stderr and "Shell cwd was reset" notices to the result text, so stdout is counted from `toolUseResult.stdout`), or the `aggregated_output` lines of a Codex command item. It is null when the output is shared (`rangeShared`) or unknown (the Codex JavaScript fallback, where the script decides what it prints).
 
 ### User messages
 
@@ -200,7 +201,7 @@ Discovered documents:
 - Global: `~/.agents/skills/**`, `~/.claude/skills/**` (symlinks followed; documents deduplicated by realpath, so most land in `~/.agents/skills`), `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.codex/skills/**`, `~/.gemini/config/skills/**`. Read-only: `~/.claude/plugins/cache/**/skills/**`, `~/.codex/plugins/cache/**/skills/**`, `~/.claude/skills/synced/**`.
 - Project: `AGENTS.md`, `CLAUDE.md`, `.claude/skills/**`, `.agents/skills/**` at the project root.
 
-Every regular file under a skill dir is a document (skill `SKILL.md` and its references); dot-directories and `node_modules` are skipped, and files over 1 MB are recorded without content. Markdown files get sections.
+Every regular file under a skill dir is a document (skill `SKILL.md` and its references); dot-directories, `node_modules`, and binary files (images, fonts, archives) are skipped, and files over 1 MB are recorded without content. Markdown files get sections.
 
 Versions: each content hash is a `document_versions` row with line count, byte size, and `first_observed_at` (when Tripup first saw that content). Tripup knows a version only from its own observation: an event before the first observation has no known version.
 

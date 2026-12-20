@@ -1,0 +1,16 @@
+{
+  "name": "@tripup/core",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "ingest:real": "node scripts/ingest-real.ts"
+  },
+  "dependencies": {
+    "@tripup/contracts": "workspace:*",
+    "zod": "^4.6.7"
+  }
+}
