@@ -12,7 +12,9 @@ const repo = resolve(root, "..", "..");
 
 execFileSync(process.execPath, [join(root, "scripts", "build.ts"), "--no-renderer"], { stdio: "inherit" });
 
-const vite = spawn("pnpm", ["--filter", "@tripup/web", "dev"], { cwd: repo, stdio: "inherit" });
+// Vite's own binary (not `pnpm dev`), so stopping it on quit is not reported as a failed run.
+const web = join(repo, "apps", "web");
+const vite = spawn(join(web, "node_modules", ".bin", "vite"), [], { cwd: web, stdio: "inherit" });
 const stopVite = () => {
   if (vite.exitCode === null) vite.kill("SIGTERM");
 };
