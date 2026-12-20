@@ -1,7 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { findGitRoot, normalizeRemote, ProjectResolver } from "../src/projects/resolve.ts";
+import { findGitRoot, normalizeRemote, ProjectResolver, sessionRoot } from "../src/projects/resolve.ts";
 import { gitRepo, gitWorktree, tempDir, write } from "./helpers.ts";
 
 const NO_REMOTES = new Map<string, string>();
@@ -117,5 +117,20 @@ describe("normalizeRemote", () => {
     expect(normalizeRemote("git@github.com:AppearAI/Backbone.git")).toBe("github.com/appearai/backbone");
     expect(normalizeRemote("https://github.com/AppearAI/Backbone")).toBe("github.com/appearai/backbone");
     expect(normalizeRemote("ssh://git@github.com:22/AppearAI/Backbone.git")).toBe("github.com:22/appearai/backbone");
+  });
+});
+
+describe("sessionRoot", () => {
+  it("infers the working tree of a deleted worktree from the cwd", () => {
+    const base = { root: null, via: "ancestor" };
+    expect(sessionRoot({ ...base, root: "/live/root", cwd: "/x" }, "/code/app")).toBe("/live/root");
+    expect(sessionRoot({ ...base, cwd: "/Users/me/.t3/worktrees/Backbone/t3-abc/apps/web", via: "siblings" }, "/code/Backbone")).toBe("/Users/me/.t3/worktrees/Backbone/t3-abc");
+    expect(sessionRoot({ ...base, cwd: "/code/app/.claude/worktrees/fix-1/src" }, "/code/app")).toBe("/code/app/.claude/worktrees/fix-1");
+    // Siblings agreed on the project: each sibling is a worktree root, so the cwd is one.
+    expect(sessionRoot({ ...base, cwd: "/Users/me/wt/app-2", via: "siblings" }, "/code/app")).toBe("/Users/me/wt/app-2");
+    // A deleted directory inside the main checkout is in the main tree.
+    expect(sessionRoot({ ...base, cwd: "/code/app/tmp/gone" }, "/code/app")).toBe("/code/app");
+    expect(sessionRoot({ ...base, cwd: "/elsewhere/gone", via: "remote" }, "/code/app")).toBeNull();
+    expect(sessionRoot({ ...base, cwd: null }, "/code/app")).toBeNull();
   });
 });

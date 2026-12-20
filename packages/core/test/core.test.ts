@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { createApiClient } from "@tripup/contracts";
 import { connectToCore, holdCore, startCore, type Connection } from "../src/index.ts";
 import { acquireCoreLock } from "../src/lock.ts";
 import { LOCK_PID_FILE_NAME } from "../src/paths.ts";
@@ -146,6 +147,69 @@ describe("holdCore", () => {
       expect(response.status).toBe(200);
     } finally {
       await holder.close();
+    }
+  });
+});
+
+describe("sessions in deleted worktrees", () => {
+  it("map their reads to project documents by the inferred worktree root, one touch per tool call", async () => {
+    const home = tempDir();
+    const repo = join(home, "repo");
+    gitRepo(repo);
+    write(join(repo, "AGENTS.md"), "# Rules\nline 2\nline 3\n");
+    // The session ran in <repo>/.claude/worktrees/gone, which no longer exists.
+    const cwd = join(repo, ".claude", "worktrees", "gone");
+    const sid = "5e55a0b1-2222-4222-8222-222222222222";
+    const line = (fields: Record<string, unknown>) => JSON.stringify({ isSidechain: false, cwd, sessionId: sid, ...fields });
+    const transcript = [
+      line({ type: "user", uuid: "u1", parentUuid: null, timestamp: "2026-12-01T10:00:00.000Z", message: { role: "user", content: "follow the rules" } }),
+      line({
+        type: "assistant",
+        uuid: "a1",
+        parentUuid: "u1",
+        timestamp: "2026-12-01T10:00:01.000Z",
+        message: { id: "m1", type: "message", role: "assistant", content: [{ type: "tool_use", id: "toolu_read", name: "Read", input: { file_path: join(cwd, "AGENTS.md") } }] },
+      }),
+      line({
+        type: "user",
+        uuid: "u2",
+        parentUuid: "a1",
+        timestamp: "2026-12-01T10:00:01.500Z",
+        message: { role: "user", content: [{ tool_use_id: "toolu_read", type: "tool_result", content: "# Rules" }] },
+        toolUseResult: { type: "text", file: { filePath: join(cwd, "AGENTS.md"), content: "# Rules\nline 2\nline 3\n", numLines: 3, startLine: 1, totalLines: 3 } },
+      }),
+      line({
+        type: "assistant",
+        uuid: "a2",
+        parentUuid: "u2",
+        timestamp: "2026-12-01T10:00:02.000Z",
+        message: { id: "m2", type: "message", role: "assistant", content: [{ type: "tool_use", id: "toolu_sed", name: "Bash", input: { command: "sed -n '1,2p' AGENTS.md" } }] },
+      }),
+      line({
+        type: "user",
+        uuid: "u3",
+        parentUuid: "a2",
+        timestamp: "2026-12-01T10:00:02.500Z",
+        message: { role: "user", content: [{ tool_use_id: "toolu_sed", type: "tool_result", content: "# Rules\nline 2", is_error: false }] },
+        toolUseResult: { stdout: "# Rules\nline 2", stderr: "", interrupted: false, isImage: false },
+      }),
+    ].join("\n");
+    write(join(home, ".claude", "projects", "-repo--claude-worktrees-gone", `${sid}.jsonl`), `${transcript}\n`);
+    const dataDir = tempDir();
+    const core = await startCore({ home, dataDir }, { watch: false, intervalMs: 0, initialSweep: false, classify: false, providers: fakeProviders() });
+    try {
+      const client = createApiClient({ baseUrl: core.url, token: core.info.token });
+      await client.scan();
+      expect(core.db.prepare("SELECT project_via, root FROM sessions").get()).toEqual({ project_via: "ancestor", root: null });
+      const project = (await client.scopes()).find((s) => s.scope.kind === "project")!;
+      const usage = (await client.usage(project.key)).find((u) => u.document.relPath === "AGENTS.md")!;
+      // The Read call and the Bash call (an exec event plus its parsed read) are one touch each.
+      expect(usage).toMatchObject({ touches: 2, reads: 2, sessions: 1 });
+      // The worktree's version is unknown, but the document never changed: mapped, as assumed.
+      expect(usage.readMapping).toEqual({ mapped: 2, assumed: 2, changedSince: 0, rangeUnknown: 0 });
+      expect(usage.sections.map((section) => section.reads)).toEqual([2]);
+    } finally {
+      await core.close();
     }
   });
 });

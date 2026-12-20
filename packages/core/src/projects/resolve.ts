@@ -26,6 +26,29 @@ export interface Resolution {
   via: ProjectVia;
 }
 
+/** A deleted worktree in a cwd: `~/.t3/worktrees/<Repo>/<id>` or `<repo>/.claude/worktrees/<id>`. */
+const WORKTREE_IN_CWD = [/^(.*\/\.t3\/worktrees\/[^/]+\/[^/]+)(?:\/|$)/, /^(.*\/\.claude\/worktrees\/[^/]+)(?:\/|$)/];
+
+/**
+ * The working tree a session ran in, for matching its paths to project documents by relative path
+ * (docs/ARCHITECTURE.md, Projects and scopes). The resolved root when its cwd still exists; for a
+ * resolved session whose cwd is gone (a deleted worktree), inferred from the cwd: a known worktree
+ * layout, the cwd itself when siblings under the same parent agreed on the project (each sibling is
+ * a worktree root), or the project's main tree when the cwd is inside it. Null when none applies.
+ */
+export function sessionRoot(session: { root: string | null; cwd: string | null; via: string | null }, projectRoot: string | null): string | null {
+  if (session.root) return session.root;
+  const cwd = session.cwd;
+  if (!cwd || !isAbsolute(cwd)) return null;
+  for (const pattern of WORKTREE_IN_CWD) {
+    const match = pattern.exec(cwd);
+    if (match) return match[1]!;
+  }
+  if (session.via === "siblings") return cwd;
+  if (projectRoot && (cwd === projectRoot || cwd.startsWith(`${projectRoot}/`))) return projectRoot;
+  return null;
+}
+
 /** Finds the git repository an existing path belongs to; null when it is not in one. */
 export function findGitRoot(path: string): GitRoot | null {
   let dir = realpathOrNull(path);

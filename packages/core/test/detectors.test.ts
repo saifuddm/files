@@ -144,6 +144,20 @@ describe("touches", () => {
     ]);
   });
 
+  it("counts one touch per tool call and document, keeping the call's read; edits touch", () => {
+    const exec = ev("exec", { callId: "call_1" }, { command: "grep -n x .claude/skills/deploy/SKILL.md && cat .claude/skills/deploy/SKILL.md", cwd: WORKTREE });
+    const search = ev("search", { callId: "call_1", path: `${WORKTREE}/.claude/skills/deploy/SKILL.md` });
+    const readIt = read(`${WORKTREE}/.claude/skills/deploy/SKILL.md`, { callId: "call_1" });
+    const again = read(`${WORKTREE}/.claude/skills/deploy/SKILL.md`, { callId: "call_2" });
+    const edit = ev("edit", { callId: "call_3", path: `${WORKTREE}/AGENTS.md` });
+    const touched = detectSession(session([exec, search, readIt, again, edit]), index, env).touches;
+    expect(touched).toEqual([
+      { eventId: readIt.id, documentId: PROJECT_SKILL.id, direct: true },
+      { eventId: again.id, documentId: PROJECT_SKILL.id, direct: true },
+      { eventId: edit.id, documentId: AGENTS.id, direct: true },
+    ]);
+  });
+
   it("credits a read of a missing file in a skill to the skill, not as a read of its SKILL.md", () => {
     const missing = { ...read(`${demoDir}/references/gone.md`), evidence: "missing" as const };
     expect(detectSession(session([missing]), index, env).touches).toEqual([{ eventId: missing.id, documentId: SKILL.id, direct: false }]);

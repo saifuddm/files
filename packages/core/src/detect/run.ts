@@ -17,6 +17,7 @@ import {
 import { DETECTOR_VERSIONS, detectSession, SESSION_DETECTORS, tripupKey, type DetectEnv, type DetectEvent, type FindingDraft } from "./detectors.ts";
 import { UNUSED_SKILL_WINDOW_DAYS, unusedSkillFindings } from "./unused-skill.ts";
 import { isAcknowledged } from "../acks.ts";
+import { sessionRoot } from "../projects/resolve.ts";
 
 /**
  * Detection in the ingest worker, after each sweep (docs/ARCHITECTURE.md, Detectors). Sessions idle
@@ -83,13 +84,23 @@ export class Detection {
     const detectors = SESSION_DETECTORS.map((name) => `'${name}:${DETECTOR_VERSIONS[name]}'`).join(", ");
     const pending = this.db
       .prepare(
-        `SELECT s.id, s.agent, s.project_id, s.root, s.last_event_at FROM sessions s
+        `SELECT s.id, s.agent, s.project_id, s.root, s.cwd, s.project_via, s.last_event_at, p.root AS project_root
+         FROM sessions s LEFT JOIN projects p ON p.id = s.project_id
          WHERE s.project_status != 'ignored' AND s.last_event_at IS NOT NULL AND s.last_event_at <= ?
            AND (SELECT count(*) FROM session_detections d WHERE d.session_id = s.id AND d.last_event_at = s.last_event_at
                 AND d.detector || ':' || d.version IN (${detectors})) < ${SESSION_DETECTORS.length}
          ORDER BY s.last_event_at DESC`,
       )
-      .all(this.idleBefore()) as Array<{ id: number; agent: Agent; project_id: number | null; root: string | null; last_event_at: string }>;
+      .all(this.idleBefore()) as Array<{
+      id: number;
+      agent: Agent;
+      project_id: number | null;
+      root: string | null;
+      cwd: string | null;
+      project_via: string | null;
+      last_event_at: string;
+      project_root: string | null;
+    }>;
     const deleteTouches = this.db.prepare("DELETE FROM document_touches WHERE session_id = ?");
     const insertTouch = this.db.prepare("INSERT OR IGNORE INTO document_touches (session_id, event_id, document_id, direct) VALUES (?, ?, ?, ?)");
     const deleteFindings = this.db.prepare(`DELETE FROM findings WHERE session_id = ? AND detector IN (${SESSION_DETECTORS.map((d) => `'${d}'`).join(", ")})`);
@@ -97,7 +108,9 @@ export class Detection {
     const insertFinding = this.insertFinding();
     for (let start = 0; start < pending.length; start += BATCH_SESSIONS) {
       const batch = pending.slice(start, start + BATCH_SESSIONS).map((session) => {
-        const place = { projectId: session.project_id, root: session.root };
+        // A deleted worktree has no root on record: infer it, so its paths still map to project documents.
+        const root = session.project_id === null ? session.root : sessionRoot({ root: session.root, cwd: session.cwd, via: session.project_via }, session.project_root);
+        const place = { projectId: session.project_id, root };
         return { session, result: detectSession({ id: session.id, agent: session.agent, ...place, events: this.loadEvents(session.id) }, index, this.env) };
       });
       const now = new Date(this.now()).toISOString();

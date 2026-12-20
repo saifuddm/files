@@ -9,10 +9,11 @@ import type { CatalogIndex, IndexedDocument, SessionPlace, Skill } from "./catal
  */
 
 export const DETECTOR_VERSIONS: Record<DetectorName | "touches", number> = {
-  touches: 2,
-  read_past_end: 1,
-  missing_file: 2,
-  reread_loop: 3,
+  // 3: one touch per tool call and document; edits touch; sessions in deleted worktrees map by inferred root.
+  touches: 3,
+  read_past_end: 2,
+  missing_file: 3,
+  reread_loop: 4,
   unused_skill: 2,
   repeated_correction: 1,
 };
@@ -59,8 +60,8 @@ export interface Touch {
   eventId: number;
   documentId: number;
   /**
-   * The event is about this document itself: a read or search of its path, or a load of its skill
-   * (for a SKILL.md). False when the event only touched the skill: another path in the skill's
+   * The event is about this document itself: a read, search, or edit of its path, or a load of its
+   * skill (for a SKILL.md). False when the event only touched the skill: another path in the skill's
    * directory (a missing file, a reference), or a command naming the skill's directory. Only direct
    * reads count as reads of the document (usage, heatmaps, loaded-rule claims).
    */
@@ -211,28 +212,35 @@ function rereadLoop(session: DetectSession, index: CatalogIndex): FindingDraft[]
 const SKILL_PATH_IN_TEXT = /([^\s'"`=:;|&()<>]*\/)?skills\/([A-Za-z0-9._@-]+)/g;
 
 /**
- * Which catalog documents each event touched: reads and searches by path, skill loads and slash
- * commands by name, and commands whose text names a path in a skill directory.
+ * Which catalog documents each tool call touched (docs/ARCHITECTURE.md, Detectors): reads, searches,
+ * and edits by path, skill loads and slash commands by name, and commands whose text names a path in
+ * a skill directory. One touch per (tool call, document): a shell command is one exec event plus a
+ * read or search event per file it parsed, all with the same call id, and counts once, as its
+ * direct event when it has one (so it still counts as a read). Events without a call id count alone.
  */
 function touchesOf(session: DetectSession, index: CatalogIndex, env: DetectEnv): Touch[] {
-  const touches = new Map<string, Touch>();
-  const add = (eventId: number, doc: IndexedDocument | null | undefined, direct: boolean) => {
+  const touches = new Map<string, Touch & { rank: number }>();
+  const add = (event: DetectEvent, doc: IndexedDocument | null | undefined, direct: boolean) => {
     if (!doc) return;
-    const key = `${eventId}:${doc.id}`;
-    touches.set(key, { eventId, documentId: doc.id, direct: direct || (touches.get(key)?.direct ?? false) });
+    const key = `${event.callId === null ? `event:${event.id}` : `call:${event.callId}`}\0${doc.id}`;
+    const existing = touches.get(key);
+    // Keep the call's most specific event: a read of the document, else another direct event, else the command.
+    const rank = direct ? (event.kind === "read" ? 2 : 1) : 0;
+    if (!existing || rank > existing.rank) touches.set(key, { eventId: event.id, documentId: doc.id, direct, rank });
   };
   for (const event of session.events) {
     switch (event.kind) {
       case "read":
-      case "search": {
+      case "search":
+      case "edit": {
         if (!event.path) break;
         const doc = index.documentFor(event.path, session);
-        if (doc) add(event.id, doc, true);
-        else add(event.id, index.skillFor(event.path, session)?.skillMd, false);
+        if (doc) add(event, doc, true);
+        else add(event, index.skillFor(event.path, session)?.skillMd, false);
         break;
       }
       case "skill_load":
-        add(event.id, index.skillByName(String(event.data.name ?? ""), session)?.skillMd, true);
+        add(event, index.skillByName(String(event.data.name ?? ""), session)?.skillMd, true);
         break;
       case "exec": {
         const command = String(event.data.command ?? "");
@@ -243,11 +251,11 @@ function touchesOf(session: DetectSession, index: CatalogIndex, env: DetectEnv):
           const expanded = raw.startsWith("~/") ? join(env.home, raw.slice(2)) : raw;
           if (!isAbsolute(expanded) && !cwd) continue;
           const path = env.realpath(isAbsolute(expanded) ? normalize(expanded) : join(cwd!, expanded));
-          add(event.id, index.skillFor(path, session)?.skillMd, false);
+          add(event, index.skillFor(path, session)?.skillMd, false);
         }
         break;
       }
     }
   }
-  return [...touches.values()];
+  return [...touches.values()].map(({ rank: _rank, ...touch }) => touch);
 }
