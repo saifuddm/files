@@ -1,7 +1,7 @@
 import { useEffect, useMemo } from "react";
 import { documentLabel, type Agent, type DocumentUsage } from "@tripup/contracts";
 import type { Nav, Navigate } from "../App.tsx";
-import { AGENT_LABEL, ago, apiScope, count, plural, scopeTag } from "../format.ts";
+import { AGENT_LABEL, ago, ALL_SCOPE, apiScope, count, plural, scopeTag } from "../format.ts";
 import { useResource } from "../live.tsx";
 import { useScopes } from "../resources.ts";
 import { scopeLabel } from "../Toolbar.tsx";
@@ -48,6 +48,7 @@ export function UsageScreen({ nav, navigate }: { nav: Nav; navigate: Navigate })
                 meta={
                   usage.touches > 0 ? (
                     <>
+                      {nav.scope === ALL_SCOPE && usage.document.scope.kind === "project" && <span className="tag">{scopeTag(usage.document.scope, scopes.data)}</span>}
                       <span>
                         {plural(usage.touches, "touch", "touches")} · {plural(usage.sessions, "session")}
                       </span>

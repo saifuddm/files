@@ -293,7 +293,8 @@ describe("skills and docs", () => {
     renderApp(fakeClient({ usage: vi.fn(async () => [documentUsage(), project]) }));
     await openSection("Skills and docs");
     const list = await screen.findByRole("option", { name: /~\/\.claude\/skills\/pr-board\/SKILL\.md/ });
-    expect(screen.getByRole("option", { name: /^AGENTS\.md/ })).toBeTruthy();
+    // In All, a project document names its project.
+    expect(screen.getByRole("option", { name: /^AGENTS\.md/ }).textContent).toContain("Project: Backbone");
     await userEvent.click(list);
     expect((await screen.findByRole("heading", { level: 2 })).textContent).toBe("~/.claude/skills/pr-board/SKILL.md");
     await userEvent.click(screen.getByRole("option", { name: /^AGENTS\.md/ }));
