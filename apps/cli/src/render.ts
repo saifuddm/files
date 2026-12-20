@@ -3,6 +3,8 @@ import { ago, shortKey, table, tildify, truncate } from "./format.ts";
 
 /** Human output for each kind of API data. `--json` prints the data itself. */
 
+const plural = (n: number, one: string) => `${n} ${n === 1 ? one : `${one}s`}`;
+
 type Labels = Map<string, string>;
 const label = (labels: Labels, key: string) => labels.get(key) ?? key;
 
@@ -20,14 +22,10 @@ export function statusText(status: CoreStatus): string {
 }
 
 export function sweepSummary(stats: SweepStats): string {
-  const parts = [
-    `${stats.filesIngested} of ${stats.filesSeen} files read`,
-    `${stats.eventsStored} events stored`,
-    `${stats.sessionsDetected} sessions detected`,
-  ];
-  if (stats.filesFailed) parts.push(`${stats.filesFailed} files failed`);
+  const parts = [`${stats.filesIngested} of ${plural(stats.filesSeen, "file")} read`, `${plural(stats.eventsStored, "event")} stored`, `${plural(stats.sessionsDetected, "session")} detected`];
+  if (stats.filesFailed) parts.push(`${plural(stats.filesFailed, "file")} failed`);
   if (stats.filesGone) parts.push(`${stats.filesGone} gone`);
-  if (stats.documentsChanged) parts.push(`${stats.documentsChanged} documents changed`);
+  if (stats.documentsChanged) parts.push(`${plural(stats.documentsChanged, "document")} changed`);
   if (stats.sessionsClassified) parts.push(`${stats.sessionsClassified} classified (${stats.classificationsFailed} failed)`);
   return `${parts.join(", ")} in ${(stats.elapsedMs / 1000).toFixed(1)} s`;
 }
@@ -62,8 +60,6 @@ export function tripupsText(tripups: Tripup[], labels: Labels): string {
     ]),
   );
 }
-
-const plural = (n: number, one: string) => `${n} ${n === 1 ? one : `${one}s`}`;
 
 /** Single-quotes a shell word when it needs it. */
 const shellWord = (word: string) => (/^[\w@%+=:,./~-]+$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`);
