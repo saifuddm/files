@@ -357,6 +357,7 @@ describe("fix prompt", () => {
       evidence: [],
       ruleLoadedIn: [],
       members: [join(skillDir, "references", "limits.md")],
+      manualOnlyMembers: [],
       fixPerMember: false,
     };
     const context = promptContext(db, tripup);

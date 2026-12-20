@@ -260,14 +260,58 @@ describe("fixes through the API", () => {
     }
   });
 
+  it("marks manual-only skills from their front matter, never fixes them, and has nothing to fix when all are", async () => {
+    const { core, client, home } = await coreWithTripup();
+    try {
+      await client.updateSettings({ fix: { provider: "claude", model: "sonnet" } });
+      const manualMd = join(home, ".agents", "skills", "release", "SKILL.md");
+      write(manualMd, "---\nname: release\ndisable-model-invocation: true  # user only\n---\n# Release\n");
+      await client.scan();
+      const manualDoc = core.db.prepare("SELECT id, skill_dir, user_only FROM documents WHERE path = ?").get(manualMd) as { id: number; skill_dir: string; user_only: number };
+      const demo = core.db.prepare("SELECT id, skill_dir, user_only FROM documents WHERE path LIKE '%/demo/SKILL.md'").get() as { id: number; skill_dir: string; user_only: number };
+      expect([manualDoc.user_only, demo.user_only]).toEqual([1, 0]);
+
+      const insert = (key: string, skills: Array<{ member: string; name: string; documentId: number; userOnly: boolean }>) =>
+        core.db
+          .prepare(
+            `INSERT INTO findings (session_id, detector, detector_version, tripup_key, scope_project_id, subject, title, document_id, applicable, event_ids, first_ts, last_ts, data)
+             VALUES (NULL, 'unused_skill', 3, ?, NULL, 'unused-skills', 'x', NULL, ?, '[]', '2026-11-20', '2026-12-20', ?)`,
+          )
+          .run(key, skills.some((s) => !s.userOnly) ? 1 : 0, JSON.stringify({ members: skills.map((s) => s.member), skills, sessions: 25 }));
+      const loadable = { member: demo.skill_dir, name: "demo", documentId: demo.id, userOnly: false };
+      const manual = { member: manualDoc.skill_dir, name: "release", documentId: manualDoc.id, userOnly: true };
+      insert("mixed", [loadable, manual]);
+      const mixed = await client.tripup("mixed");
+      expect(mixed).toMatchObject({ applicable: true, fixPerMember: true, members: [demo.skill_dir, manualDoc.skill_dir], manualOnlyMembers: [manualDoc.skill_dir] });
+      expect(mixed.explanation).toContain("Agents can load these, but didn't (1)");
+      expect(mixed.explanation).toContain("Manual-only (1): you have to invoke these yourself (`disable-model-invocation: true`), so agents never load them.");
+      // A manual-only member: refused with why, before any provider.
+      for (const call of [client.fixPrompt("mixed", undefined, manualDoc.skill_dir), client.generateFix("mixed", undefined, manualDoc.skill_dir)]) {
+        const error = await rejection(call);
+        expect(error.code).toBe("bad_request");
+        expect(error.message).toMatch(/is manual-only, so there is no fix for it\. Manual-only: you have to invoke these yourself/);
+      }
+      expect((await client.fixPrompt("mixed", undefined, demo.skill_dir)).prompt).toContain("Skill demo unused");
+
+      insert("manual", [manual]);
+      const allManual = await client.tripup("manual");
+      expect(allManual).toMatchObject({ applicable: false, fixPerMember: false, manualOnlyMembers: [manualDoc.skill_dir] });
+      expect(allManual.explanation).not.toContain("Agents can load these");
+      const error = await rejection(client.generateFix("manual"));
+      expect(error).toMatchObject({ code: "bad_request", message: expect.stringMatching(/every skill in trip-up manual is manual-only, so there is nothing to fix/) });
+    } finally {
+      await core.close();
+    }
+  });
+
   it("fixes one member of an unused-skill roll-up at a time", async () => {
     const { core, client, skill, replies } = await coreWithTripup();
     try {
       await client.updateSettings({ fix: { provider: "claude", model: "sonnet" } });
       const doc = core.db.prepare("SELECT id, skill_dir FROM documents WHERE path = ?").get(skill) as { id: number; skill_dir: string };
       const skills = [
-        { member: doc.skill_dir, name: "demo", documentId: doc.id },
-        { member: "/elsewhere/skills/other", name: "other", documentId: doc.id },
+        { member: doc.skill_dir, name: "demo", documentId: doc.id, userOnly: false },
+        { member: "/elsewhere/skills/other", name: "other", documentId: doc.id, userOnly: false },
       ];
       core.db
         .prepare(

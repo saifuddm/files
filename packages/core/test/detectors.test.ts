@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { isUserOnlySkill } from "../src/catalog/markdown.ts";
 import { CatalogIndex, type IndexedDocument } from "../src/detect/catalog-index.ts";
 import { clusterCorrections, correctionCandidates, correctionsFromOutput, type StoredCorrection } from "../src/detect/corrections.ts";
 import { detectSession, type DetectEvent, type DetectSession } from "../src/detect/detectors.ts";
@@ -18,6 +19,7 @@ const doc = (fields: Partial<IndexedDocument> & Pick<IndexedDocument, "path" | "
   skillDir: null,
   readOnly: false,
   firstObservedAt: "2026-01-01T00:00:00.000Z",
+  userOnly: false,
   ...fields,
 });
 
@@ -178,12 +180,12 @@ describe("unused_skill", () => {
   it("fires for untouched user skills installed for the whole window with 20+ sessions in scope, one roll-up per scope", () => {
     const findings = unusedSkillFindings(index, input());
     expect(findings.filter((f) => f.applicable).map((f) => [f.subject, f.scopeProjectId, f.title, f.data])).toEqual([
-      ["unused-skills", null, "Skill demo unused in 20 sessions over 30 days", { members: [demoDir], skills: [{ member: demoDir, name: "demo", documentId: SKILL.id }], sessions: 20 }],
+      ["unused-skills", null, "Skill demo unused in 20 sessions over 30 days", { members: [demoDir], skills: [{ member: demoDir, name: "demo", documentId: SKILL.id, userOnly: false }], sessions: 20 }],
       [
         "unused-skills",
         7,
         "Skill deploy unused in 20 sessions over 30 days",
-        { members: [".claude/skills/deploy"], skills: [{ member: ".claude/skills/deploy", name: "deploy", documentId: PROJECT_SKILL.id }], sessions: 20 },
+        { members: [".claude/skills/deploy"], skills: [{ member: ".claude/skills/deploy", name: "deploy", documentId: PROJECT_SKILL.id, userOnly: false }], sessions: 20 },
       ],
     ]);
     // Plugins roll up into one non-applicable finding per source.
@@ -197,6 +199,50 @@ describe("unused_skill", () => {
     expect(unusedSkillFindings(index, input({ installedAt: () => windowStart }))).toHaveLength(3);
     const touched = unusedSkillFindings(index, input({ touchedDocumentIds: new Set([REF.id]) }));
     expect(touched.flatMap((f) => (f.data as { members: string[] }).members)).not.toContain(demoDir);
+  });
+});
+
+describe("unused_skill and manual-only skills", () => {
+  const input = {
+    windowStart: "2026-11-20T00:00:00.000Z",
+    windowEnd: "2026-12-20T00:00:00.000Z",
+    sessionsInScope: () => UNUSED_SKILL_MIN_SESSIONS,
+    touchedDocumentIds: new Set<number>(),
+    installedAt: () => "2026-10-01T00:00:00.000Z",
+  };
+  const skillAt = (name: string, userOnly: boolean) =>
+    doc({ path: `${REPO}/.agents/skills/${name}/SKILL.md`, relPath: `.agents/skills/${name}/SKILL.md`, scope: "project", projectId: 7, skillName: name, skillDir: `${REPO}/.agents/skills/${name}`, userOnly });
+  const rollup = (docs: IndexedDocument[]) => unusedSkillFindings(new CatalogIndex(docs, new Map([[7, REPO]])), input)[0]!;
+
+  it("keeps manual-only skills in the roll-up, marked, and counts them in the title", () => {
+    const finding = rollup([skillAt("deploy", false), skillAt("release", true), skillAt("ship", true)]);
+    expect(finding.title).toBe("3 skills unused in 20 sessions over 30 days (2 manual-only)");
+    expect(finding.applicable).toBe(true);
+    expect((finding.data as { skills: Array<{ name: string; userOnly: boolean }> }).skills.map((s) => [s.name, s.userOnly])).toEqual([
+      ["deploy", false],
+      ["release", true],
+      ["ship", true],
+    ]);
+  });
+
+  it("has nothing to fix when every member is manual-only", () => {
+    const finding = rollup([skillAt("release", true), skillAt("ship", true)]);
+    expect(finding).toMatchObject({ applicable: false, title: "2 skills unused in 20 sessions over 30 days (2 manual-only)" });
+    expect(rollup([skillAt("release", true)])).toMatchObject({ applicable: false, title: "Skill release unused in 20 sessions over 30 days (manual-only)" });
+    expect(rollup([skillAt("deploy", false)])).toMatchObject({ applicable: true, title: "Skill deploy unused in 20 sessions over 30 days" });
+  });
+});
+
+describe("isUserOnlySkill", () => {
+  it("reads disable-model-invocation from the front matter only", () => {
+    const fm = (line: string, body = "") => `---\nname: x\n${line}\ndescription: y\n---\n# X\n${body}`;
+    for (const value of ["true", "True", "yes", "on", '"true"', "'yes'", "true  # for user-only"]) expect(isUserOnlySkill(fm(`disable-model-invocation: ${value}`)), value).toBe(true);
+    for (const value of ["false", "no", '"false"', ""]) expect(isUserOnlySkill(fm(`disable-model-invocation: ${value}`)), value).toBe(false);
+    // Absent, indented (not a top-level key), or only in the body.
+    expect(isUserOnlySkill(fm(""))).toBe(false);
+    expect(isUserOnlySkill(fm("  disable-model-invocation: true"))).toBe(false);
+    expect(isUserOnlySkill("# X\ndisable-model-invocation: true\n")).toBe(false);
+    expect(isUserOnlySkill(fm("", "disable-model-invocation: true"))).toBe(false);
   });
 });
 

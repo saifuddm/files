@@ -14,7 +14,8 @@ export const DETECTOR_VERSIONS: Record<DetectorName | "touches", number> = {
   read_past_end: 2,
   missing_file: 3,
   reread_loop: 4,
-  unused_skill: 2,
+  // 3: members carry userOnly (manual-only skills); a roll-up of only manual-only skills is not applicable.
+  unused_skill: 3,
   // 2: the classify prompt leaves out product and design decisions made while discussing a feature or reviewing code.
   repeated_correction: 2,
 };

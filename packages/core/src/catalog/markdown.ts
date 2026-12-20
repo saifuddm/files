@@ -1,6 +1,26 @@
 import type { Section } from "@tripup/contracts";
 
 /**
+ * A skill only its user can invoke: its SKILL.md front matter sets `disable-model-invocation` to
+ * true (`true`, `yes`, `on`, quoted or not, a trailing `# comment` allowed). Agents never load such
+ * a skill on their own, so it is never "unused" through an agent's fault.
+ */
+export function isUserOnlySkill(text: string): boolean {
+  const lines = text.split(/\r?\n/);
+  if (lines[0]?.trim() !== "---") return false;
+  for (let i = 1; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (line.trim() === "---") return false;
+    // Top-level keys only (no indentation).
+    const match = /^disable[-_]model[-_]invocation\s*:\s*(.*)$/i.exec(line);
+    if (!match) continue;
+    const value = match[1]!.replace(/\s+#.*$/, "").trim().replace(/^(["'])(.*)\1$/, "$2").trim();
+    return /^(true|yes|on)$/i.test(value);
+  }
+  return false;
+}
+
+/**
  * ATX headings with the line range each one covers: up to the line before the next heading of the
  * same or a higher level, or the end of the file. Front matter and fenced code are skipped.
  */

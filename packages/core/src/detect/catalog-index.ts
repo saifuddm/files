@@ -21,6 +21,8 @@ export interface IndexedDocument {
   skillDir: string | null;
   readOnly: boolean;
   firstObservedAt: string;
+  /** A SKILL.md that makes its skill manual-only (`disable-model-invocation: true`). */
+  userOnly: boolean;
 }
 
 export interface Skill {
@@ -36,6 +38,8 @@ export interface Skill {
   source: string | null;
   skillMd: IndexedDocument | null;
   documents: IndexedDocument[];
+  /** Only its user invokes it (SKILL.md sets `disable-model-invocation: true`): agents never load it on their own. */
+  userOnly: boolean;
 }
 
 /** Where a session ran: project documents under its root are matched by relative path. */
@@ -75,11 +79,15 @@ export class CatalogIndex {
           source: doc.readOnly ? readOnlySource(doc.skillDir) : null,
           skillMd: null,
           documents: [],
+          userOnly: false,
         };
         skills.set(doc.skillDir, skill);
       }
       skill.documents.push(doc);
-      if (doc.path === join(doc.skillDir, "SKILL.md")) skill.skillMd = doc;
+      if (doc.path === join(doc.skillDir, "SKILL.md")) {
+        skill.skillMd = doc;
+        skill.userOnly = doc.userOnly;
+      }
     }
     this.skills = [...skills.values()];
     for (const skill of this.skills) {
@@ -94,7 +102,7 @@ export class CatalogIndex {
   static load(db: Db): CatalogIndex {
     const rows = db
       .prepare(
-        `SELECT id, scope, project_id, path, rel_path, kind, skill_name, skill_dir, read_only, first_observed_at
+        `SELECT id, scope, project_id, path, rel_path, kind, skill_name, skill_dir, read_only, first_observed_at, user_only
          FROM documents WHERE gone_at IS NULL`,
       )
       .all() as Array<Record<string, unknown>>;
@@ -115,6 +123,7 @@ export class CatalogIndex {
         skillDir: (row.skill_dir as string | null) ?? worktreeSkillDir(relPath, skillName, projectId === null ? undefined : roots.get(projectId)),
         readOnly: row.read_only === 1,
         firstObservedAt: row.first_observed_at as string,
+        userOnly: row.user_only === 1,
       };
     });
     return new CatalogIndex(documents, roots);

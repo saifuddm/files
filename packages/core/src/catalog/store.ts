@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { extname, join } from "node:path";
+import { basename, extname, join } from "node:path";
 import type { DocumentScope, Section } from "@tripup/contracts";
 import type { Db } from "../db/open.ts";
 import { statOrNull } from "../fs.ts";
 import { lineCount } from "../text.ts";
 import { discoverProjectDocuments, MAX_DOCUMENT_BYTES, type CatalogFile } from "./discover.ts";
-import { markdownSections } from "./markdown.ts";
+import { isUserOnlySkill, markdownSections } from "./markdown.ts";
 
 /**
  * Catalog SQL: documents, versions by content hash, observed content transitions, sections, and
@@ -26,6 +26,8 @@ export interface DocumentContent {
   byteSize: number;
   /** null for files that are not Markdown. */
   sections: Section[] | null;
+  /** A SKILL.md whose front matter makes the skill manual-only (`disable-model-invocation: true`). */
+  userOnly: boolean;
   /** When this content was read: the observation time of the transition. */
   observedAt: string;
 }
@@ -49,6 +51,7 @@ export function readDocumentContent(path: string): Content | null {
     lineCount: lineCount(text),
     byteSize: bytes.length,
     sections: extname(path).toLowerCase() === ".md" ? markdownSections(text) : null,
+    userOnly: basename(path) === "SKILL.md" && isUserOnlySkill(text),
     observedAt: new Date().toISOString(),
   };
 }
@@ -94,7 +97,7 @@ export class CatalogStore {
         `INSERT INTO documents (scope, project_id, path, rel_path, kind, skill_name, skill_dir, read_only, first_observed_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
       ),
-      updateDocStat: db.prepare("UPDATE documents SET size = ?, mtime_ms = ?, current_hash = ?, gone_at = NULL WHERE id = ?"),
+      updateDocStat: db.prepare("UPDATE documents SET size = ?, mtime_ms = ?, current_hash = ?, user_only = ?, gone_at = NULL WHERE id = ?"),
       markGone: db.prepare("UPDATE documents SET gone_at = ?, current_hash = NULL WHERE id = ? AND gone_at IS NULL"),
       insertVersion: db.prepare(
         `INSERT INTO document_versions (document_id, hash, line_count, byte_size, first_observed_at) VALUES (?, ?, ?, ?, ?)
@@ -151,7 +154,7 @@ export class CatalogStore {
           observedAt,
         ) as { id: number }).id;
       const hash = content === "too_large" ? null : this.recordVersion(id, content);
-      this.statements.updateDocStat.run(file.size, file.mtimeMs, hash, id);
+      this.statements.updateDocStat.run(file.size, file.mtimeMs, hash, content !== "too_large" && content.userOnly ? 1 : 0, id);
       const transition = !row || hash !== row.current_hash || row.gone_at !== null;
       if (transition) {
         this.statements.insertObservation.run(id, observedAt, hash);

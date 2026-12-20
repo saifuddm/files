@@ -96,10 +96,30 @@ export const TripupDetail = Tripup.extend({
    * skill names); missing_file: the missing paths.
    */
   members: z.array(z.string()),
-  /** Each member is fixed on its own: pass `member` to fix-prompt and fix generation (unused_skill roll-ups of writable skills). */
+  /**
+   * unused_skill roll-ups of a scope's own skills: the members that are manual-only (their SKILL.md
+   * sets `disable-model-invocation: true`). Agents never load them on their own, so they have no fix.
+   */
+  manualOnlyMembers: z.array(z.string()),
+  /**
+   * Each member is fixed on its own: pass `member` to fix-prompt and fix generation (unused_skill
+   * roll-ups of writable skills with at least one member that is not manual-only; see fixableMembers).
+   */
   fixPerMember: z.boolean(),
 });
 export type TripupDetail = z.infer<typeof TripupDetail>;
+
+/** The members of a roll-up that can be fixed: every member that is not manual-only. */
+export function fixableMembers(tripup: Pick<TripupDetail, "members" | "manualOnlyMembers">): string[] {
+  return tripup.members.filter((member) => !tripup.manualOnlyMembers.includes(member));
+}
+
+/** How unused_skill roll-ups group their members, the same words in the core, the app, the CLI, and MCP. */
+export const UNUSED_SKILL_GROUPS = {
+  agentLoadable: "Agents can load these, but didn't",
+  manualOnly:
+    "Manual-only: you have to invoke these yourself (`disable-model-invocation: true`), so agents never load them. If you didn't use them either, consider removing them.",
+} as const;
 
 /** Skills and docs: how often each document (and each section of it) is read, by agent. */
 export const SectionUsage = z.object({

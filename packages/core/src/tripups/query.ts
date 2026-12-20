@@ -1,4 +1,4 @@
-import type { Agent, DetectorName, EvidenceItem, ProjectCount, Scope, ScopeSummary, Tripup, TripupDetail, TripupDocument } from "@tripup/contracts";
+import { UNUSED_SKILL_GROUPS, type Agent, type DetectorName, type EvidenceItem, type ProjectCount, type Scope, type ScopeSummary, type Tripup, type TripupDetail, type TripupDocument } from "@tripup/contracts";
 import type { Db } from "../db/open.ts";
 import { basename } from "node:path";
 import { readTextOrNull } from "../fs.ts";
@@ -91,15 +91,38 @@ export function getTripup(db: Db, key: string): TripupDetail | null {
     data: string | null;
   }>;
   const eventIds = [...new Set(findings.flatMap((f) => JSON.parse(f.event_ids) as number[]))];
-  const members = [...new Set(findings.flatMap((f) => ((f.data ? JSON.parse(f.data) : {}) as { members?: string[] }).members ?? []))];
+  const data = findings.map((f) => (f.data ? JSON.parse(f.data) : {}) as { members?: string[]; skills?: UnusedSkillMember[] });
+  const members = [...new Set(data.flatMap((d) => d.members ?? []))];
+  const manualOnlyMembers = [...new Set(data.flatMap((d) => (d.skills ?? []).filter((s) => s.userOnly).map((s) => s.member)))];
+  const ownRollup = tripup.detector === "unused_skill" && tripup.subject === UNUSED_SKILLS_SUBJECT;
   return {
     ...tripup,
-    explanation: tripup.detector === "missing_file" ? missingFileExplanation(db, tripup.document?.id ?? null, members) : EXPLANATIONS[tripup.detector],
+    explanation:
+      tripup.detector === "missing_file"
+        ? missingFileExplanation(db, tripup.document?.id ?? null, members)
+        : ownRollup
+          ? unusedSkillsExplanation(members.length - manualOnlyMembers.length, manualOnlyMembers.length)
+          : EXPLANATIONS[tripup.detector],
     evidence: evidence(db, eventIds),
     ruleLoadedIn: tripup.detector === "repeated_correction" ? ruleLoadedIn(db, key, tripup.subject) : [],
     members,
-    fixPerMember: tripup.detector === "unused_skill" && tripup.subject === UNUSED_SKILLS_SUBJECT && tripup.applicable,
+    manualOnlyMembers,
+    fixPerMember: ownRollup && tripup.applicable && manualOnlyMembers.length < members.length,
   };
+}
+
+/** A scope's own unused skills, in two groups: agents could load these but didn't (fixable), and manual-only (no fix). */
+function unusedSkillsExplanation(loadable: number, manual: number): string {
+  const parts = [
+    "These skills were installed for the whole window and no session in their scope loaded them, ran them, or read a file in them, although enough sessions ran there to expect it.",
+  ];
+  if (loadable > 0) {
+    parts.push(
+      `${UNUSED_SKILL_GROUPS.agentLoadable} (${loadable}): ${loadable === 1 ? "its description" : "their descriptions"} may not match how you ask for ${loadable === 1 ? "it" : "them"}; each is fixed on its own.`,
+    );
+  }
+  if (manual > 0) parts.push(`${UNUSED_SKILL_GROUPS.manualOnly.replace(/^Manual-only:/, `Manual-only (${manual}):`)} There is no fix for ${manual === 1 ? "it" : "them"} here.`);
+  return parts.join(" ");
 }
 
 /** missing_file: whether the skill links to the missing files (a stale link to fix) or agents guessed them (add an index). */
@@ -123,7 +146,7 @@ function missingFileExplanation(db: Db, skillDocumentId: number | null, members:
  * is not fixed per member or `member` is not one of its members.
  */
 export function tripupForMember(db: Db, tripup: TripupDetail, member: string): TripupDetail | null {
-  if (!tripup.fixPerMember) return null;
+  if (!tripup.fixPerMember || tripup.manualOnlyMembers.includes(member)) return null;
   const row = db.prepare("SELECT data FROM findings WHERE tripup_key = ? AND data IS NOT NULL LIMIT 1").get(tripup.key) as { data: string } | undefined;
   const data = (row ? JSON.parse(row.data) : {}) as { skills?: UnusedSkillMember[]; sessions?: number };
   const skill = data.skills?.find((s) => s.member === member);
@@ -136,6 +159,7 @@ export function tripupForMember(db: Db, tripup: TripupDetail, member: string): T
       "This skill was installed for the whole window and no session in its scope loaded it, ran it, or read a file in it, although enough sessions ran there to expect it. Its description may not match how you ask for it.",
     document,
     members: [member],
+    manualOnlyMembers: [],
     fixPerMember: false,
   };
 }

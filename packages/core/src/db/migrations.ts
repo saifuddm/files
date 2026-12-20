@@ -284,4 +284,10 @@ export const MIGRATIONS: readonly string[] = [
     stats TEXT NOT NULL
   );
   `,
+  // Manual-only skills (SKILL.md front matter `disable-model-invocation: true`). Forgetting every
+  // SKILL.md's stat makes the next sweep read them again and set the flag.
+  `
+  ALTER TABLE documents ADD COLUMN user_only INTEGER NOT NULL DEFAULT 0;
+  UPDATE documents SET size = NULL WHERE kind = 'skill_file' AND path LIKE '%/SKILL.md';
+  `,
 ];

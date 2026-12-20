@@ -16,6 +16,7 @@ import {
   type ProviderRole,
   type Scope,
   type TripupDetail,
+  UNUSED_SKILL_GROUPS,
 } from "@tripup/contracts";
 import { acknowledge, isAcknowledged, PROMPT_SHAPES } from "../acks.ts";
 import { transaction, type Db } from "../db/open.ts";
@@ -366,6 +367,12 @@ export class FixService {
   private buildPrompt(key: string, escalateFrom: number | null, member: string | null) {
     let tripup: TripupDetail | null = getTripup(this.db, key);
     if (!tripup) throw new CoreError("not_found", `no trip-up ${key}`);
+    if (member !== null && tripup.manualOnlyMembers.includes(member)) {
+      throw new CoreError("bad_request", `${member} is manual-only, so there is no fix for it. ${UNUSED_SKILL_GROUPS.manualOnly}`);
+    }
+    if (member === null && tripup.detector === "unused_skill" && !tripup.applicable && tripup.manualOnlyMembers.length > 0) {
+      throw new CoreError("bad_request", `every skill in trip-up ${key} is manual-only, so there is nothing to fix. ${UNUSED_SKILL_GROUPS.manualOnly}`);
+    }
     if (member !== null) {
       tripup = tripupForMember(this.db, tripup, member);
       if (!tripup) throw new CoreError("bad_request", `${JSON.stringify(member)} is not a member of trip-up ${key} that can be fixed on its own`);
