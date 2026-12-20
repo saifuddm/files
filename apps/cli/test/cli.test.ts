@@ -1,0 +1,195 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { createApiClient, envelope, SweepStats, Tripup, TripupDetail, FixProposal } from "@tripup/contracts";
+import { connectToCore, startCore } from "@tripup/core";
+import { z } from "zod";
+import { run } from "../src/cli.ts";
+import type { Context } from "../src/context.ts";
+import { fakeProvider, fakeProviders, fixture, gitRepo, tempDir, write } from "../../../packages/core/test/helpers.ts";
+
+const SKILL_TEXT = Array.from({ length: 12 }, (_, i) => (i === 0 ? "# Demo" : `line ${i + 1}`)).join("\n") + "\n";
+
+/** A home whose Claude transcript reads ~/.agents/skills/demo/SKILL.md past its end: one read_past_end trip-up. */
+function fixtureHome() {
+  const home = tempDir();
+  gitRepo(join(home, "repo"));
+  const skill = join(home, ".agents", "skills", "demo", "SKILL.md");
+  write(skill, SKILL_TEXT);
+  write(join(home, ".claude", "projects", "-repo", "5e55a0b1-1111-4111-8111-111111111111.jsonl"), fixture("claude/main.jsonl", home));
+  return { home, skill, dataDir: tempDir() };
+}
+
+function testContext() {
+  const { home, skill, dataDir } = fixtureHome();
+  const out: string[] = [];
+  const err: string[] = [];
+  const questions: string[] = [];
+  const replies: Array<string | Error> = [];
+  const claude = fakeProvider("claude", replies);
+  const providers = fakeProviders({ claude });
+  const ctx: Context = {
+    dataDir,
+    home,
+    io: {
+      stdout: (text) => out.push(text),
+      stderr: (text) => err.push(text),
+      interactive: false,
+      confirm: async (question) => {
+        questions.push(question);
+        return false;
+      },
+    },
+    coreOptions: { providers, classify: false },
+  };
+  const cli = async (...argv: string[]) => {
+    out.length = 0;
+    err.length = 0;
+    const code = await run(argv, ctx);
+    return { code, stdout: out.join("\n"), stderr: err.join("\n") };
+  };
+  const json = async (...argv: string[]) => {
+    const result = await cli(...argv, "--json");
+    return { ...result, body: JSON.parse(result.stdout) as { schemaVersion: number; ok: boolean; data?: unknown; error?: { code: string; message: string } } };
+  };
+  /** A core that keeps running across commands, as the app or `tripup serve` would be. */
+  const startRunningCore = () => startCore({ home, dataDir }, { watch: false, intervalMs: 0, initialSweep: false, classify: false, providers });
+  return { ctx, cli, json, home, skill, dataDir, claude, replies, questions, startRunningCore };
+}
+
+const fixReply = (skill: string) =>
+  JSON.stringify({
+    kind: "doc_edit",
+    summary: "Say how long the skill is",
+    rationale: "Agents read past the end.",
+    changes: [{ path: skill, edits: [{ oldText: "# Demo\n", newText: "# Demo\n\nThis file has 12 lines.\n" }], newContent: null }],
+  });
+
+describe("argument parsing and exit codes", () => {
+  it("answers usage errors with exit 2, in the envelope under --json", async () => {
+    const { cli, json } = testContext();
+    expect((await cli("--help")).code).toBe(0);
+    expect((await cli("--help")).stdout).toContain("fix generate <tripup>");
+    expect((await cli("tripups", "--help")).stdout).toContain("Usage: tripup tripups [--scope");
+    expect((await cli()).code).toBe(2);
+
+    for (const argv of [["nope"], ["fix"], ["tripup", "show"], ["tripups", "--bogus"], ["tripups", "extra"], ["models", "gpt"], ["fix", "show", "abc"], ["ack", "both", "global"]]) {
+      const result = await json(...argv);
+      expect(result.code, argv.join(" ")).toBe(2);
+      expect(result.body).toMatchObject({ schemaVersion: 1, ok: false, error: { code: "bad_request" } });
+    }
+    const human = await cli("fix", "show", "abc");
+    expect(human.stdout).toBe("");
+    expect(human.stderr).toMatch(/^tripup: fix id must be a positive integer/);
+    expect((await json("--version")).body).toMatchObject({ ok: true, data: { version: expect.any(String) } });
+  });
+
+  it("exits 3 when fix generate without --wait finds no running core", async () => {
+    const { json, dataDir } = testContext();
+    const result = await json("fix", "generate", "abcd1234");
+    expect(result.code).toBe(3);
+    expect(result.body.error).toMatchObject({ code: "core_unavailable" });
+    expect(connectToCore(dataDir)).toBeNull();
+  });
+});
+
+describe("commands without a running core", () => {
+  it("scans with an in-process core, then reads trip-ups, scopes, and usage from short-lived cores", async () => {
+    const { cli, json, skill, dataDir } = testContext();
+    const scan = await json("scan");
+    expect(scan.code).toBe(0);
+    expect(envelope(SweepStats).parse(scan.body)).toMatchObject({ ok: true, data: { filesIngested: 1 } });
+
+    const human = await cli("scan");
+    expect(human.stderr).toMatch(/No Tripup core was running: started one in this process for the scan/);
+    expect(human.stdout).toMatch(/^Scanned: /);
+    expect(connectToCore(dataDir)).toBeNull(); // the in-process core is gone
+
+    const tripups = envelope(z.array(Tripup)).parse((await json("tripups", "--scope", "global")).body);
+    expect(tripups.ok && tripups.data).toEqual([expect.objectContaining({ detector: "read_past_end", subject: skill, applicable: true })]);
+    const key = tripups.ok ? tripups.data[0]!.key : "";
+    expect((await json("tripups", "--scope", "project:999")).body).toMatchObject({ ok: true, data: [] });
+    expect((await json("tripups", "--scope", "no-such-project")).code).toBe(2);
+
+    const list = await cli("tripups");
+    expect(list.stderr).toMatch(/No Tripup core is running: read from a core started in this process/);
+    expect(list.stdout).toMatch(/^KEY\s+DETECTOR\s+SCOPE/);
+    expect(list.stdout).toContain(key.slice(0, 8));
+
+    // A key prefix resolves; the detail carries the evidence.
+    const detail = envelope(TripupDetail).parse((await json("tripup", "show", key.slice(0, 6))).body);
+    expect(detail.ok && detail.data.evidence[0]).toMatchObject({ agent: "claude", path: skill });
+    expect((await cli("tripup", "show", key)).stdout).toContain(`Fix: tripup fix generate ${key.slice(0, 8)} --wait`);
+    expect((await json("tripup", "show", "ffffffff")).code).toBe(1);
+
+    expect((await json("scopes")).body).toMatchObject({ ok: true, data: expect.arrayContaining([expect.objectContaining({ key: "global" })]) });
+    const usage = await json("usage", "--scope", "global");
+    expect(usage.body).toMatchObject({ ok: true, data: [expect.objectContaining({ document: expect.objectContaining({ path: skill }) })] });
+    expect((await json("settings", "get", "effort")).body).toMatchObject({ ok: true, data: { key: "effort" } });
+  });
+});
+
+describe("fixes from the CLI", () => {
+  it("needs an acknowledgement, generates with --wait, and applies and reverts only after a person confirms at a terminal", async () => {
+    const t = testContext();
+    await t.json("scan");
+    const core = await t.startRunningCore();
+    try {
+      await createApiClient({ baseUrl: core.url, token: core.info.token }).updateSettings({ fix: { provider: "claude", model: "sonnet" } });
+      const key = ((await t.json("tripups")).body.data as Tripup[])[0]!.key;
+
+      const refused = await t.json("fix", "generate", key);
+      expect(refused.code).toBe(1);
+      expect(refused.body.error).toMatchObject({ code: "ack_required", message: expect.stringContaining("tripup ack fix global") });
+      expect(t.claude.prompts).toEqual([]);
+
+      // ack refuses without a TTY; with one, it shows the prompt first, then records the acknowledgement.
+      expect((await t.json("ack", "fix", "global")).code).toBe(1);
+      t.ctx.io.interactive = true;
+      const answers = [true, false, true, true];
+      t.ctx.io.confirm = async (question) => {
+        t.questions.push(question);
+        return answers.shift() ?? false;
+      };
+      const ack = await t.cli("ack", "fix", "global");
+      expect(ack.code).toBe(0);
+      expect(ack.stdout).toContain(t.skill); // the prompt preview, printed before the question
+      expect(t.questions[0]).toMatch(/^Send fix prompts like this for global to claude\?/);
+
+      t.replies.push(fixReply(t.skill));
+      t.ctx.io.interactive = false;
+      const generated = await t.json("fix", "generate", key.slice(0, 8), "--wait");
+      expect(generated.body.error).toBeUndefined();
+      expect(generated.code).toBe(0);
+      const fix = FixProposal.parse(generated.body.data);
+      expect(fix).toMatchObject({ status: "ready", kind: "doc_edit", applicable: true });
+
+      // No TTY, or --json: refused before anything is written.
+      expect((await t.json("fix", "apply", String(fix.id))).code).toBe(1);
+      t.ctx.io.interactive = true;
+      expect((await t.json("fix", "apply", String(fix.id))).code).toBe(1);
+      expect(readFileSync(t.skill, "utf8")).toBe(SKILL_TEXT);
+
+      // A person declines, then confirms.
+      const declined = await t.cli("fix", "apply", String(fix.id));
+      expect(declined.code).toBe(1);
+      expect(declined.stdout).toContain("+This file has 12 lines.");
+      expect(readFileSync(t.skill, "utf8")).toBe(SKILL_TEXT);
+      const applied = await t.cli("fix", "apply", String(fix.id));
+      expect(applied.code).toBe(0);
+      expect(readFileSync(t.skill, "utf8")).toContain("This file has 12 lines.");
+
+      const reverted = await t.cli("fix", "revert", String(fix.id));
+      expect(reverted.code).toBe(0);
+      expect(readFileSync(t.skill, "utf8")).toBe(SKILL_TEXT);
+      expect(t.questions.slice(1)).toEqual([`Apply fix #${fix.id} (1 file)?`, `Apply fix #${fix.id} (1 file)?`, `Revert fix #${fix.id} (1 file)?`]);
+
+      // Commands used the running core: no in-process note.
+      const status = await t.cli("status");
+      expect(status.stderr).toBe("");
+      expect(status.stdout).toContain(`pid ${process.pid}`);
+    } finally {
+      await core.close();
+    }
+  });
+});
