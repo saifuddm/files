@@ -104,8 +104,9 @@ export function getTripup(db: Db, key: string): TripupDetail | null {
 
 /** missing_file: whether the skill links to the missing files (a stale link to fix) or agents guessed them (add an index). */
 function missingFileExplanation(db: Db, skillDocumentId: number | null, members: string[]): string {
-  const { linked, guessed } = missingLinks(db, skillDocumentId, members);
-  const list = (paths: string[]) => paths.map((p) => basename(p)).join(", ");
+  const { linked, guessed, inSkill } = missingLinks(db, skillDocumentId, members);
+  // Paths in the skill, not file names: `references/x.md` is missing while `x.md` may exist.
+  const list = (paths: string[]) => paths.map((p) => inSkill.get(p) ?? p).join(", ");
   const parts = [EXPLANATIONS.missing_file];
   if (linked.length > 0) parts.push(`The skill links to ${list(linked)} (one of its files names ${linked.length === 1 ? "it" : "them"}), so the link is stale: point it at the right file or remove it.`);
   if (guessed.length > 0) {
