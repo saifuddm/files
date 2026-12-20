@@ -1,0 +1,200 @@
+import { useEffect, useMemo, useState } from "react";
+import type { Tripup, TripupDetail } from "@tripup/contracts";
+import type { Nav, Navigate } from "../App.tsx";
+import { AGENT_LABEL, agentsLabel, day, DETECTOR_LABEL, plural, scopeTag, tildify } from "../format.ts";
+import { useResource } from "../live.tsx";
+import { useScopes } from "../resources.ts";
+import { scopeLabel } from "../Toolbar.tsx";
+import { Detail, DetailTitle, Failed, ListItem, ListPane, Loading, Notice, Section } from "../ui.tsx";
+import { FixPanel } from "./FixPanel.tsx";
+
+export const sortTripups = (tripups: readonly Tripup[]) =>
+  [...tripups].sort((a, b) => b.sessions - a.sessions || b.findings - a.findings || b.lastSeen.localeCompare(a.lastSeen));
+
+export function TripupsScreen({ nav, navigate }: { nav: Nav; navigate: Navigate }) {
+  const scopes = useScopes();
+  const list = useResource(`tripups:${nav.scope}`, (client) => client.tripups(nav.scope));
+  const items = useMemo(() => sortTripups(list.data ?? []), [list.data]);
+  const selected = items.find((t) => t.key === nav.tripup) ?? items[0] ?? null;
+
+  useEffect(() => {
+    if (selected && selected.key !== nav.tripup) navigate({ tripup: selected.key });
+  }, [selected, nav.tripup, navigate]);
+
+  return (
+    <div className="grid h-full grid-cols-[300px_minmax(0,1fr)]">
+      <ListPane label="Trip-ups">
+        {list.error && !list.data ? (
+          <Failed error={list.error} retry={list.reload} />
+        ) : !list.data ? (
+          <Loading what="trip-ups" />
+        ) : items.length === 0 ? (
+          <EmptyTripups scope={scopeLabel(nav.scope, scopes.data)} />
+        ) : (
+          items.map((tripup) => (
+            <ListItem
+              key={tripup.key}
+              selected={tripup.key === selected?.key}
+              onSelect={() => navigate({ tripup: tripup.key })}
+              title={tripup.title}
+              meta={
+                <>
+                  <span className="tag">{DETECTOR_LABEL[tripup.detector]}</span>
+                  {tripup.sessions > 0 && (
+                    <span>
+                      {agentsLabel(tripup.agents)} · {tripup.sessions}×
+                    </span>
+                  )}
+                  {!tripup.applicable && <span className="tag">Read-only</span>}
+                </>
+              }
+            />
+          ))
+        )}
+      </ListPane>
+      {selected ? <TripupDetailPane key={selected.key} tripupKey={selected.key} nav={nav} navigate={navigate} /> : <div />}
+    </div>
+  );
+}
+
+function EmptyTripups({ scope }: { scope: string }) {
+  return (
+    <Notice>
+      No trip-ups in {scope}. Tripup checks every session once it has been idle for 30 minutes, so new trip-ups show up here as your agents work.
+    </Notice>
+  );
+}
+
+function TripupDetailPane({ tripupKey, nav, navigate }: { tripupKey: string; nav: Nav; navigate: Navigate }) {
+  const detail = useResource(`tripup:${tripupKey}`, (client) => client.tripup(tripupKey));
+  if (detail.error && !detail.data) return <Failed error={detail.error} retry={detail.reload} />;
+  if (!detail.data) return <Loading what="the trip-up" />;
+  return <TripupView tripup={detail.data} nav={nav} navigate={navigate} />;
+}
+
+export function TripupView({ tripup, nav, navigate }: { tripup: TripupDetail; nav: Nav; navigate: Navigate }) {
+  const scopes = useScopes();
+  const projects = tripup.scope.kind === "global" ? tripup.projects.filter((p) => p.sessions > 0) : [];
+  const most = Math.max(1, ...projects.map((p) => p.sessions));
+  const escalateFrom = nav.escalate?.key === tripup.key ? nav.escalate.from : null;
+  // A roll-up fixed per member: escalation continues the failed fix's member, otherwise the first.
+  const escalated = useResource(escalateFrom !== null && tripup.fixPerMember ? `fix:${escalateFrom}` : null, (client) => client.fix(escalateFrom!));
+  const [picked, setMember] = useState<string | null>(null);
+  const member = picked ?? escalated.data?.member ?? tripup.members[0] ?? null;
+  return (
+    <Detail>
+      <DetailTitle
+        title={tripup.title}
+        tags={
+          <>
+            <span className="tag">{DETECTOR_LABEL[tripup.detector]}</span>
+            <span className="tag">{scopeTag(tripup.scope, scopes.data)}</span>
+            {tripup.agents.length > 0 && <span className="tag">{agentsLabel(tripup.agents)}</span>}
+            {tripup.sessions > 0 && <span className="tag">{plural(tripup.sessions, "session")}</span>}
+            <span className="tag">{tripup.firstSeen.slice(0, 10) === tripup.lastSeen.slice(0, 10) ? day(tripup.lastSeen) : `${day(tripup.firstSeen)} – ${day(tripup.lastSeen)}`}</span>
+          </>
+        }
+      />
+
+      <Section
+        title={
+          <>
+            What the agent had
+            {tripup.document && (
+              <>
+                {" · "}
+                <span className="selectable font-mono text-[11px]">{tildify(tripup.document.path)}</span>
+              </>
+            )}
+          </>
+        }
+      >
+        {tripup.ruleLoadedIn.length > 0 ? (
+          <div className="box grid gap-1">
+            {tripup.ruleLoadedIn.map((rule) => (
+              <div key={`${rule.documentId}:${rule.line}`}>
+                <span className="text-muted-fg">
+                  {tildify(rule.path)}:{rule.line}
+                </span>
+                {"  "}
+                <mark className="rounded-sm bg-[color-mix(in_srgb,var(--warning)_22%,transparent)] text-fg">{rule.text}</mark>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <p className="m-0 max-w-[64ch] text-xs text-pretty">{tripup.explanation}</p>
+        )}
+        {tripup.ruleLoadedIn.length > 0 && <p className="mt-2 mb-0 max-w-[64ch] text-xs text-pretty text-muted-fg">Rule loaded, then broken. {tripup.explanation}</p>}
+      </Section>
+
+      {tripup.members.length > 0 && !tripup.fixPerMember && (
+        <Section title={tripup.detector === "missing_file" ? `Missing paths (${tripup.members.length})` : `Skills with no touch (${tripup.members.length})`}>
+          <ul className="box m-0 grid max-h-40 list-none gap-0 overflow-y-auto">
+            {tripup.members.map((member) => (
+              <li key={member}>{tildify(member)}</li>
+            ))}
+          </ul>
+        </Section>
+      )}
+      {tripup.fixPerMember && (
+        <Section title={`Skills with no touch (${tripup.members.length}) · each is fixed on its own`}>
+          <div className="ring-hair grid max-h-48 overflow-y-auto rounded-md" role="radiogroup" aria-label="Skill to fix">
+            {tripup.members.map((m, i) => (
+              <button
+                key={m}
+                role="radio"
+                aria-checked={m === member}
+                onClick={() => setMember(m)}
+                className={`focus-ring px-2.5 py-1 text-left font-mono text-[11px] ${i > 0 ? "hair-t" : ""} ${m === member ? "bg-selected" : "hover:bg-muted"}`}
+              >
+                {tildify(m)}
+              </button>
+            ))}
+          </div>
+        </Section>
+      )}
+
+      {projects.length > 0 && (
+        <Section title="Where it happens">
+          <div className="grid gap-[5px]">
+            {projects.map((project) => (
+              <div key={project.projectId ?? "none"} className="grid grid-cols-[minmax(0,160px)_minmax(0,1fr)_32px] items-center gap-2.5 text-xs">
+                <span className="truncate font-mono text-[11px]">{project.name ?? "No project"}</span>
+                <span className="h-2 overflow-hidden rounded-sm bg-grid">
+                  <span className="block h-full bg-accent" style={{ width: `${(project.sessions / most) * 100}%` }} />
+                </span>
+                <span className="text-right text-muted-fg tabular-nums">{project.sessions}</span>
+              </div>
+            ))}
+          </div>
+        </Section>
+      )}
+
+      {tripup.evidence.length > 0 && (
+        <Section title="What happened">
+          <div>
+            {tripup.evidence.map((item, i) => (
+              <div key={item.eventId} className={`grid grid-cols-[52px_76px_minmax(0,1fr)] items-baseline gap-2 py-1.5 text-xs ${i > 0 ? "hair-t" : ""}`}>
+                <span className="text-[11px] text-muted-fg tabular-nums">{day(item.ts)}</span>
+                <span className="text-[11px] text-muted-fg">{AGENT_LABEL[item.agent]}</span>
+                <span className="grid min-w-0 gap-0.5">
+                  <span className="selectable line-clamp-3 font-mono text-[11px] break-words whitespace-pre-wrap">{item.action}</span>
+                  {item.excerpt && <span className="selectable line-clamp-2 font-mono text-[11px] break-words text-muted-fg">{item.excerpt}</span>}
+                </span>
+              </div>
+            ))}
+          </div>
+        </Section>
+      )}
+
+      <FixPanel
+        key={member ?? ""}
+        tripup={tripup}
+        member={tripup.fixPerMember ? member : null}
+        escalateFrom={escalateFrom}
+        onEscalationDone={() => navigate({ escalate: null })}
+        navigate={navigate}
+      />
+    </Detail>
+  );
+}

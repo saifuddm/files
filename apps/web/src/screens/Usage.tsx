@@ -1,0 +1,156 @@
+import { useEffect, useMemo } from "react";
+import type { Agent, DocumentUsage } from "@tripup/contracts";
+import type { Nav, Navigate } from "../App.tsx";
+import { AGENT_LABEL, ago, count, plural, scopeTag, tildify } from "../format.ts";
+import { useResource } from "../live.tsx";
+import { useScopes } from "../resources.ts";
+import { scopeLabel } from "../Toolbar.tsx";
+import { Detail, DetailTitle, Failed, ListItem, ListPane, Loading, Notice, Section } from "../ui.tsx";
+
+/** Untouched documents listed below the touched ones; the rest are counted. */
+const UNTOUCHED_SHOWN = 50;
+
+const AGENT_COLOR: Record<Agent, string> = { claude: "var(--tripped)", codex: "var(--accent)", antigravity: "var(--success)" };
+
+export function UsageScreen({ nav, navigate }: { nav: Nav; navigate: Navigate }) {
+  const scopes = useScopes();
+  const usage = useResource(`usage:${nav.scope}`, (client) => client.usage(nav.scope));
+  const sorted = useMemo(
+    () => [...(usage.data ?? [])].sort((a, b) => b.touches - a.touches || b.reads - a.reads || a.document.relPath.localeCompare(b.document.relPath)),
+    [usage.data],
+  );
+  const touched = sorted.filter((d) => d.touches > 0);
+  const untouched = sorted.filter((d) => d.touches === 0);
+  const shown = [...touched, ...untouched.slice(0, UNTOUCHED_SHOWN)];
+  const selected = sorted.find((d) => d.document.id === nav.document) ?? shown[0] ?? null;
+
+  useEffect(() => {
+    if (selected && selected.document.id !== nav.document) navigate({ document: selected.document.id });
+  }, [selected, nav.document, navigate]);
+
+  return (
+    <div className="grid h-full grid-cols-[300px_minmax(0,1fr)]">
+      <ListPane label="Documents">
+        {usage.error && !usage.data ? (
+          <Failed error={usage.error} retry={usage.reload} />
+        ) : !usage.data ? (
+          <Loading what="skills and docs" />
+        ) : sorted.length === 0 ? (
+          <Notice>No skills or instruction files found for {scopeLabel(nav.scope, scopes.data)}.</Notice>
+        ) : (
+          <>
+            {shown.map((usage) => (
+              <ListItem
+                key={usage.document.id}
+                selected={usage.document.id === selected?.document.id}
+                onSelect={() => navigate({ document: usage.document.id })}
+                title={<span className="font-mono text-[11px] break-all">{usage.document.relPath}</span>}
+                meta={
+                  usage.touches > 0 ? (
+                    <>
+                      <span>
+                        {plural(usage.touches, "touch", "touches")} · {plural(usage.sessions, "session")}
+                      </span>
+                      <AgentBar byAgent={usage.byAgent} total={usage.touches} small />
+                    </>
+                  ) : (
+                    <span>Never touched</span>
+                  )
+                }
+              />
+            ))}
+            {untouched.length > UNTOUCHED_SHOWN && <Notice>and {count(untouched.length - UNTOUCHED_SHOWN)} more never touched</Notice>}
+          </>
+        )}
+      </ListPane>
+      {selected ? <UsageView usage={selected} /> : <div />}
+    </div>
+  );
+}
+
+function AgentBar({ byAgent, total, small = false }: { byAgent: DocumentUsage["byAgent"]; total: number; small?: boolean }) {
+  const entries = (Object.entries(byAgent) as Array<[Agent, number]>).filter(([, n]) => n > 0);
+  return (
+    <span className={`flex overflow-hidden rounded-sm bg-grid ${small ? "h-1.5 w-12" : "h-2 w-full"}`} aria-hidden={small}>
+      {entries.map(([agent, n]) => (
+        <span key={agent} className="block h-full" style={{ width: `${(n / Math.max(1, total)) * 100}%`, background: AGENT_COLOR[agent] }} title={`${AGENT_LABEL[agent]}: ${n}`} />
+      ))}
+    </span>
+  );
+}
+
+export function UsageView({ usage }: { usage: DocumentUsage }) {
+  const scopes = useScopes();
+  const { document } = usage;
+  const agents = (Object.entries(usage.byAgent) as Array<[Agent, number]>).filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1]);
+  const most = Math.max(1, ...usage.sections.map((s) => s.reads));
+  return (
+    <Detail>
+      <DetailTitle
+        title={tildify(document.path)}
+        tags={
+          <>
+            <span className="tag">{scopeTag(document.scope, scopes.data)}</span>
+            <span className="tag">{document.kind === "instructions" ? "Instructions" : document.skillName ? `Skill: ${document.skillName}` : "Skill file"}</span>
+            {document.readOnly && <span className="tag">Read-only</span>}
+          </>
+        }
+      />
+      <div className="grid grid-cols-4 gap-2">
+        {[
+          ["Touches", count(usage.touches)],
+          ["Reads", count(usage.reads)],
+          ["Sessions", count(usage.sessions)],
+          ["Last touched", usage.lastTouched ? ago(usage.lastTouched) : "Never"],
+        ].map(([label, value]) => (
+          <div key={label} className="ring-hair grid gap-0.5 rounded-lg px-2.5 py-2">
+            <span className="text-[11px] text-muted-fg">{label}</span>
+            <span className="text-[13px] tabular-nums">{value}</span>
+          </div>
+        ))}
+      </div>
+
+      <Section title="Touch share by agent">
+        {agents.length === 0 ? (
+          <p className="m-0 text-xs text-muted-fg">No agent has loaded, read, or run anything in this file.</p>
+        ) : (
+          <div className="grid gap-2">
+            <AgentBar byAgent={usage.byAgent} total={usage.touches} />
+            <div className="flex flex-wrap gap-3 text-[11px] text-muted-fg">
+              {agents.map(([agent, n]) => (
+                <span key={agent} className="flex items-center gap-1 tabular-nums">
+                  <i className="block size-2.5 rounded-sm" style={{ background: AGENT_COLOR[agent] }} />
+                  {AGENT_LABEL[agent]} {Math.round((n / Math.max(1, usage.touches)) * 100)}% · {count(n)}
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
+      </Section>
+
+      {usage.sections.length > 0 && (
+        <Section title="Reads by section">
+          <div className="grid gap-px">
+            {usage.sections.map((section) => (
+              <div key={section.idx} className="grid grid-cols-[minmax(0,1fr)_140px_36px_64px] items-center gap-2.5 py-0.5 text-xs">
+                <span className="truncate" style={{ paddingLeft: (section.level - 1) * 10 }} title={section.title}>
+                  {section.title}
+                </span>
+                <span className="h-3 rounded-sm bg-grid">
+                  <span
+                    className="block h-full rounded-sm bg-accent"
+                    style={{ width: section.reads === 0 ? 0 : `${Math.max(4, (section.reads / most) * 100)}%`, opacity: 0.35 + 0.65 * (section.reads / most) }}
+                  />
+                </span>
+                <span className="text-right text-[11px] text-muted-fg tabular-nums">{section.reads}</span>
+                <span className="text-right text-[11px] text-muted-fg tabular-nums">
+                  L{section.startLine}–{section.endLine}
+                </span>
+              </div>
+            ))}
+          </div>
+        </Section>
+      )}
+    </Detail>
+  );
+}

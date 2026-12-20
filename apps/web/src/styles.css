@@ -1,0 +1,228 @@
+@import "tailwindcss";
+
+/* macOS-like tokens: system font, hairline borders, flat fills; dark mode follows the system. */
+:root {
+  color-scheme: light dark;
+  --background: #ffffff;
+  --card: #f5f5f4;
+  --foreground: #1d1d1f;
+  --muted: rgb(0 0 0 / 0.055);
+  --selected: rgb(0 0 0 / 0.075);
+  --muted-foreground: #6e6e73;
+  --border: rgb(0 0 0 / 0.12);
+  --grid: rgb(0 0 0 / 0.07);
+  --accent: #007aff;
+  --accent-foreground: #ffffff;
+  --success: #1f9d3a;
+  --warning: #c77700;
+  --danger: #e0352b;
+  --info: #007aff;
+  --tripped: #e8590c;
+  --hairline: 1px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background: #1e1e1e;
+    --card: #262626;
+    --foreground: #f2f2f7;
+    --muted: rgb(255 255 255 / 0.07);
+    --selected: rgb(255 255 255 / 0.1);
+    --muted-foreground: #9a9aa0;
+    --border: rgb(255 255 255 / 0.12);
+    --grid: rgb(255 255 255 / 0.09);
+    --accent: #0a84ff;
+    --success: #32d74b;
+    --warning: #ffb340;
+    --danger: #ff6961;
+    --info: #64a8ff;
+    --tripped: #ff8a3d;
+  }
+}
+
+@media (min-resolution: 2dppx) {
+  :root {
+    --hairline: 0.5px;
+  }
+}
+
+@theme inline {
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", system-ui, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, monospace;
+  --color-bg: var(--background);
+  --color-card: var(--card);
+  --color-fg: var(--foreground);
+  --color-muted: var(--muted);
+  --color-selected: var(--selected);
+  --color-muted-fg: var(--muted-foreground);
+  --color-line: var(--border);
+  --color-grid: var(--grid);
+  --color-accent: var(--accent);
+  --color-success: var(--success);
+  --color-warning: var(--warning);
+  --color-danger: var(--danger);
+  --color-info: var(--info);
+  --color-tripped: var(--tripped);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  font: 13px/1.4 var(--font-sans);
+  background: var(--background);
+  color: var(--foreground);
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+  cursor: default;
+}
+
+/* Text the user may want to copy stays selectable. */
+.selectable,
+pre,
+code {
+  user-select: text;
+}
+
+@layer components {
+  .hair-b {
+    border-bottom: var(--hairline) solid var(--border);
+  }
+  .hair-r {
+    border-right: var(--hairline) solid var(--border);
+  }
+  .hair-t {
+    border-top: var(--hairline) solid var(--border);
+  }
+  .ring-hair {
+    box-shadow: 0 0 0 var(--hairline) var(--border);
+  }
+
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font: 12px var(--font-sans);
+    padding: 3px 10px;
+    border-radius: 6px;
+    border: 0;
+    color: var(--foreground);
+    background: var(--background);
+    box-shadow: 0 0 0 var(--hairline) var(--border), 0 0.5px 1px rgb(0 0 0 / 0.06);
+    white-space: nowrap;
+  }
+  .btn:hover:not(:disabled) {
+    background: var(--muted);
+  }
+  .btn:disabled {
+    opacity: 0.5;
+  }
+  .btn-primary {
+    background: var(--accent);
+    color: var(--accent-foreground);
+    box-shadow: none;
+  }
+  .btn-primary:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--accent) 88%, black);
+  }
+  .btn-plain {
+    box-shadow: none;
+    background: transparent;
+    color: var(--muted-foreground);
+  }
+  .btn-plain:hover:not(:disabled) {
+    color: var(--foreground);
+  }
+
+  .tag {
+    font-size: 11px;
+    padding: 0 6px;
+    border-radius: 4px;
+    box-shadow: 0 0 0 var(--hairline) var(--border);
+    color: var(--muted-foreground);
+    white-space: nowrap;
+  }
+
+  .dot {
+    display: inline-block;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex: none;
+    background: var(--muted-foreground);
+  }
+  .dot[data-tone="success"] {
+    background: var(--success);
+  }
+  .dot[data-tone="warning"] {
+    background: var(--warning);
+  }
+  .dot[data-tone="danger"] {
+    background: var(--danger);
+  }
+  .dot[data-tone="info"] {
+    background: var(--info);
+  }
+
+  .box {
+    font: 11px/17px var(--font-mono);
+    padding: 8px 10px;
+    border-radius: 6px;
+    background: var(--card);
+    box-shadow: 0 0 0 var(--hairline) var(--border);
+    white-space: pre-wrap;
+    word-break: break-word;
+    user-select: text;
+  }
+
+  .section-h {
+    font-size: 12px;
+    color: var(--muted-foreground);
+    margin-bottom: 6px;
+  }
+
+  .focus-ring:focus-visible,
+  .btn:focus-visible,
+  select:focus-visible,
+  input:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+
+  .control {
+    font: 12px var(--font-sans);
+    color: var(--foreground);
+    background: var(--background);
+    border: 0;
+    box-shadow: 0 0 0 var(--hairline) var(--border);
+    border-radius: 6px;
+    padding: 3px 6px;
+  }
+
+  .drag {
+    -webkit-app-region: drag;
+  }
+  .no-drag {
+    -webkit-app-region: no-drag;
+  }
+
+  .spinner {
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    border: 1.5px solid var(--border);
+    border-top-color: var(--muted-foreground);
+    animation: spin 0.8s linear infinite;
+    flex: none;
+  }
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
