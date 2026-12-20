@@ -3,7 +3,9 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { afterEach } from "vitest";
 import { openDatabase } from "../src/db/open.ts";
-import { Sweeper } from "../src/ingest/sweep.ts";
+import type { ProviderId } from "@tripup/contracts";
+import { Sweeper, type SweepOptions } from "../src/ingest/sweep.ts";
+import { ProviderError, type Provider, type Providers } from "../src/providers/index.ts";
 import { DB_FILE_NAME } from "../src/paths.ts";
 
 const cleanups: Array<() => void> = [];
@@ -42,9 +44,9 @@ export function gitWorktree(repo: string, dir: string, name: string) {
   write(join(dir, ".git"), `gitdir: ${relative(dir, admin)}\n`);
 }
 
-export function newSweeper(home: string) {
+export function newSweeper(home: string, options: SweepOptions = {}) {
   const dataDir = tempDir("tripup-data-");
-  const sweeper = new Sweeper({ home, dataDir });
+  const sweeper = new Sweeper({ home, dataDir }, { providers: fakeProviders(), ...options });
   // A second connection, as the core's main thread has; WAL lets it read what the sweeper wrote.
   const db = openDatabase(join(dataDir, DB_FILE_NAME), { readOnly: true });
   cleanups.push(() => {
@@ -54,4 +56,42 @@ export function newSweeper(home: string) {
   const all = <T = Record<string, unknown>>(sql: string, ...params: Array<string | number | null>) => db.prepare(sql).all(...params) as T[];
   const get = <T = Record<string, unknown>>(sql: string, ...params: Array<string | number | null>) => db.prepare(sql).get(...params) as T;
   return { sweeper, db, dataDir, all, get };
+}
+
+/** A provider that answers from a script: each generate() takes the next reply (text, or an Error to throw). */
+export function fakeProvider(id: ProviderId, replies: Array<string | Error> = [], options: { local?: boolean; installed?: boolean } = {}) {
+  const prompts: string[] = [];
+  const installed = options.installed ?? true;
+  const provider: Provider & { prompts: string[] } = {
+    id,
+    local: options.local ?? id === "ollama",
+    prompts,
+    async status() {
+      return { id, installed, signedIn: installed, version: installed ? "1.0.0" : null, local: options.local ?? id === "ollama", detail: null };
+    },
+    async models() {
+      return [{ id: "fake-model", label: "Fake", isDefault: true }];
+    },
+    async defaultModel() {
+      return "fake-model";
+    },
+    async generate(request) {
+      prompts.push(request.prompt);
+      const reply = replies.shift();
+      if (reply === undefined) throw new ProviderError("no scripted reply left", null);
+      if (reply instanceof Error) throw reply;
+      return { json: reply, raw: `raw:${reply}` };
+    },
+  };
+  return provider;
+}
+
+/** Providers that are all absent unless overridden: no test ever runs a real CLI. */
+export function fakeProviders(overrides: Partial<Providers> = {}): Providers {
+  return {
+    claude: fakeProvider("claude", [], { installed: false }),
+    codex: fakeProvider("codex", [], { installed: false }),
+    ollama: fakeProvider("ollama", [], { installed: false }),
+    ...overrides,
+  };
 }
