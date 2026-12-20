@@ -78,7 +78,9 @@ export function FixPanel({
     return (
       <Section title="Suggested fix">
         <p className="m-0 max-w-[64ch] text-xs text-pretty text-muted-fg">
-          {tripup.document === null
+          {tripup.manualOnlyMembers.length > 0 && tripup.manualOnlyMembers.length === tripup.members.length
+            ? "Every skill here is manual-only: agents never load them on their own, so there is nothing to fix. Remove the ones you don't use."
+            : tripup.document === null
             ? "These skills come from a plugin or synced from claude.ai, which Tripup never edits. Turn the plugin off or remove the skills you don't use."
             : "This document is read-only to Tripup (a plugin cache or a synced skill), so there is no fix to apply here."}
         </p>

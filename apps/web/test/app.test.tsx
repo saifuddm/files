@@ -1,7 +1,7 @@
 import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import { userEvent } from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiError } from "@tripup/contracts";
+import { ApiError, type TripupDetail } from "@tripup/contracts";
 import { App } from "../src/App.tsx";
 import type { CoreState, DesktopBridge } from "../src/bridge.ts";
 import { Root } from "../src/Root.tsx";
@@ -116,6 +116,51 @@ describe("trip-ups", () => {
     expect(await screen.findByText(/which Tripup never edits/)).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Generate fix" })).toBeNull();
     expect(screen.getByText("notion-search")).toBeTruthy();
+  });
+
+  it("splits an unused-skill roll-up into skills agents can load (fixable, one at a time) and manual-only skills", async () => {
+    const [manual, loadable] = ["/Users/me/.agents/skills/release", "/Users/me/.agents/skills/deploy"];
+    const rollup: TripupDetail = {
+      ...globalTripup,
+      key: "u1",
+      detector: "unused_skill",
+      title: "2 skills unused in 40 sessions over 30 days (1 manual-only)",
+      document: null,
+      members: [manual, loadable],
+      manualOnlyMembers: [manual],
+      fixPerMember: true,
+    };
+    const client = fakeClient({ tripups: vi.fn(async () => [summary(rollup)]), tripup: vi.fn(async () => rollup), fixes: vi.fn(async () => []) });
+    renderApp(client);
+    expect(await screen.findByText("Agents can load these, but didn't (1) · each is fixed on its own")).toBeTruthy();
+    expect(screen.getByText(/^Manual-only \(1\): you have to invoke these yourself/)).toBeTruthy();
+    const picker = screen.getByRole("radiogroup", { name: "Skill to fix" });
+    expect(within(picker).getAllByRole("radio").map((r) => r.textContent)).toEqual(["~/.agents/skills/deploy"]);
+    expect(within(picker).getByRole("radio").getAttribute("aria-checked")).toBe("true");
+    expect(screen.getByText("~/.agents/skills/release").closest("[role=radiogroup]")).toBeNull();
+    await userEvent.click(await screen.findByRole("button", { name: "Generate fix" }));
+    await waitFor(() => expect(client.fixPrompt).toHaveBeenCalledWith("u1", undefined, loadable));
+  });
+
+  it("offers no fix when every unused skill is manual-only", async () => {
+    const skills = ["/Users/me/.agents/skills/release", "/Users/me/.agents/skills/ship"];
+    const rollup: TripupDetail = {
+      ...globalTripup,
+      key: "u2",
+      detector: "unused_skill",
+      title: "2 skills unused in 40 sessions over 30 days (2 manual-only)",
+      document: null,
+      applicable: false,
+      members: skills,
+      manualOnlyMembers: skills,
+      fixPerMember: false,
+    };
+    renderApp(fakeClient({ tripups: vi.fn(async () => [summary(rollup)]), tripup: vi.fn(async () => rollup) }));
+    expect(await screen.findByText(/Every skill here is manual-only: agents never load them on their own, so there is nothing to fix/)).toBeTruthy();
+    expect(screen.getByText(/^Manual-only \(2\): you have to invoke these yourself/)).toBeTruthy();
+    expect(screen.queryByText(/Agents can load these/)).toBeNull();
+    expect(screen.queryByRole("radiogroup")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Generate fix" })).toBeNull();
   });
 
   it("shows every scope by default, fixable first, with read-only plugin roll-ups grouped at the bottom", async () => {

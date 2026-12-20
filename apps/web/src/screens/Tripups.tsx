@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import type { Tripup, TripupDetail } from "@tripup/contracts";
+import { fixableMembers, unusedSkillGroups, type Tripup, type TripupDetail } from "@tripup/contracts";
 import type { Nav, Navigate } from "../App.tsx";
 import { AGENT_LABEL, agentsLabel, ALL_SCOPE, apiScope, count, day, DETECTOR_LABEL, plural, scopeTag, tildify } from "../format.ts";
 import { Icon } from "../icons.tsx";
@@ -131,10 +131,11 @@ export function TripupView({ tripup, nav, navigate }: { tripup: TripupDetail; na
   const projects = tripup.scope.kind === "global" ? tripup.projects.filter((p) => p.sessions > 0) : [];
   const most = Math.max(1, ...projects.map((p) => p.sessions));
   const escalateFrom = nav.escalate?.key === tripup.key ? nav.escalate.from : null;
-  // A roll-up fixed per member: escalation continues the failed fix's member, otherwise the first.
+  // A roll-up fixed per member: escalation continues the failed fix's member, otherwise the first one agents can load.
   const escalated = useResource(escalateFrom !== null && tripup.fixPerMember ? `fix:${escalateFrom}` : null, (client) => client.fix(escalateFrom!));
   const [picked, setMember] = useState<string | null>(null);
-  const member = picked ?? escalated.data?.member ?? tripup.members[0] ?? null;
+  const member = picked ?? escalated.data?.member ?? fixableMembers(tripup)[0] ?? null;
+  const groups = unusedSkillGroups(tripup);
   return (
     <Detail>
       <DetailTitle
@@ -181,7 +182,7 @@ export function TripupView({ tripup, nav, navigate }: { tripup: TripupDetail; na
         {tripup.ruleLoadedIn.length > 0 && <p className="mt-2 mb-0 max-w-[64ch] text-xs text-pretty text-muted-fg">Rule loaded, then broken. {tripup.explanation}</p>}
       </Section>
 
-      {tripup.members.length > 0 && !tripup.fixPerMember && (
+      {tripup.members.length > 0 && groups.length === 0 && (
         <Section title={tripup.detector === "missing_file" ? `Missing paths (${tripup.members.length})` : `Skills with no touch (${tripup.members.length})`}>
           <ul className="box m-0 grid max-h-40 list-none gap-0 overflow-y-auto">
             {tripup.members.map((member) => (
@@ -190,22 +191,32 @@ export function TripupView({ tripup, nav, navigate }: { tripup: TripupDetail; na
           </ul>
         </Section>
       )}
-      {tripup.fixPerMember && (
-        <Section title={`Skills with no touch (${tripup.members.length}) · each is fixed on its own`}>
-          <div className="ring-hair grid max-h-48 overflow-y-auto rounded-md" role="radiogroup" aria-label="Skill to fix">
-            {tripup.members.map((m, i) => (
-              <button
-                key={m}
-                role="radio"
-                aria-checked={m === member}
-                onClick={() => setMember(m)}
-                className={`focus-ring px-2.5 py-1 text-left font-mono text-[11px] ${i > 0 ? "hair-t" : ""} ${m === member ? "bg-selected" : "hover:bg-muted"}`}
-              >
-                {tildify(m)}
-              </button>
-            ))}
-          </div>
-        </Section>
+      {groups.map((group) =>
+        group.fixable && tripup.fixPerMember ? (
+          <Section key={group.label} title={`${group.heading} · each is fixed on its own`}>
+            <div className="ring-hair grid max-h-48 overflow-y-auto rounded-md" role="radiogroup" aria-label="Skill to fix">
+              {group.members.map((m, i) => (
+                <button
+                  key={m}
+                  role="radio"
+                  aria-checked={m === member}
+                  onClick={() => setMember(m)}
+                  className={`focus-ring px-2.5 py-1 text-left font-mono text-[11px] ${i > 0 ? "hair-t" : ""} ${m === member ? "bg-selected" : "hover:bg-muted"}`}
+                >
+                  {tildify(m)}
+                </button>
+              ))}
+            </div>
+          </Section>
+        ) : (
+          <Section key={group.label} title={group.heading}>
+            <ul className="box m-0 grid max-h-40 list-none gap-0 overflow-y-auto">
+              {group.members.map((m) => (
+                <li key={m}>{tildify(m)}</li>
+              ))}
+            </ul>
+          </Section>
+        ),
       )}
 
       {projects.length > 0 && (

@@ -43,6 +43,7 @@ export const globalTripup: TripupDetail = {
   ],
   ruleLoadedIn: [],
   members: [],
+  manualOnlyMembers: [],
   fixPerMember: false,
 };
 
@@ -61,7 +62,7 @@ export const readOnlyTripup: TripupDetail = {
 };
 
 export const summary = (detail: TripupDetail): Tripup => {
-  const { explanation: _e, evidence: _v, ruleLoadedIn: _r, members: _m, fixPerMember: _f, ...rest } = detail;
+  const { explanation: _e, evidence: _v, ruleLoadedIn: _r, members: _m, manualOnlyMembers: _mo, fixPerMember: _f, ...rest } = detail;
   return rest;
 };
 
