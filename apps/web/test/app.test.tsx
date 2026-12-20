@@ -5,7 +5,7 @@ import { ApiError } from "@tripup/contracts";
 import { App } from "../src/App.tsx";
 import type { CoreState, DesktopBridge } from "../src/bridge.ts";
 import { Root } from "../src/Root.tsx";
-import { fakeClient, followup, followupSummary, globalTripup, preview, proposal, readOnlyTripup, summary } from "./fake-client.ts";
+import { documentUsage, fakeClient, followup, followupSummary, globalTripup, preview, proposal, readOnlyTripup, summary } from "./fake-client.ts";
 
 beforeEach(() => localStorage.clear());
 afterEach(cleanup);
@@ -152,6 +152,38 @@ describe("follow-up", () => {
     renderApp();
     await openSection("Follow-up");
     expect(await screen.findByText(/Nothing to follow up/)).toBeTruthy();
+  });
+});
+
+describe("skills and docs", () => {
+  it("shows global documents as ~/… and project documents relative to the project, in the list and the detail", async () => {
+    const project = documentUsage({
+      document: { id: 8, path: "/Users/me/Backbone/AGENTS.md", relPath: "AGENTS.md", skillName: null, readOnly: false, scope: { kind: "project", projectId: 1 }, kind: "instructions" },
+      touches: 1,
+    });
+    renderApp(fakeClient({ usage: vi.fn(async () => [documentUsage(), project]) }));
+    await openSection("Skills and docs");
+    const list = await screen.findByRole("option", { name: /~\/\.claude\/skills\/pr-board\/SKILL\.md/ });
+    expect(screen.getByRole("option", { name: /^AGENTS\.md/ })).toBeTruthy();
+    await userEvent.click(list);
+    expect((await screen.findByRole("heading", { level: 2 })).textContent).toBe("~/.claude/skills/pr-board/SKILL.md");
+    await userEvent.click(screen.getByRole("option", { name: /^AGENTS\.md/ }));
+    await waitFor(() => expect(screen.getByRole("heading", { level: 2 }).textContent).toBe("AGENTS.md"));
+  });
+
+  it("says why sections show fewer reads than the document", async () => {
+    renderApp(fakeClient({ usage: vi.fn(async () => [documentUsage()]) }));
+    await openSection("Skills and docs");
+    expect((await screen.findByTestId("read-mapping")).textContent).toBe("0 of 12 reads mapped to this version's sections; 12 not mapped (file changed since).");
+  });
+
+  it("says which section reads are assumed to be of this version", async () => {
+    const usage = documentUsage({ readMapping: { mapped: 11, assumed: 11, changedSince: 0, rangeUnknown: 1 } });
+    renderApp(fakeClient({ usage: vi.fn(async () => [usage]) }));
+    await openSection("Skills and docs");
+    expect((await screen.findByTestId("read-mapping")).textContent).toBe(
+      "11 of 12 reads mapped to this version's sections; 1 not mapped (line range unknown). 11 were read before Tripup first saw the file and are assumed to be of this version, as no change has been observed since.",
+    );
   });
 });
 

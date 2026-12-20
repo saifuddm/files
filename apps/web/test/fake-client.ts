@@ -1,5 +1,5 @@
 import { vi } from "vitest";
-import type { ApiClient, FixProposal, Followup, FollowupDetail, PromptPreview, ScopeSummary, Settings, Tripup, TripupDetail } from "@tripup/contracts";
+import type { ApiClient, DocumentUsage, FixProposal, Followup, FollowupDetail, PromptPreview, ScopeSummary, Settings, Tripup, TripupDetail } from "@tripup/contracts";
 
 /** Fixtures shaped like the core's real responses. */
 
@@ -148,6 +148,31 @@ export const followupSummary = (detail: FollowupDetail): Followup => {
 };
 
 /** An ApiClient whose every call is a vi.fn; the event stream stays open until aborted. */
+export function documentUsage(overrides: Partial<DocumentUsage> = {}): DocumentUsage {
+  return {
+    document: {
+      id: 7,
+      path: "/Users/me/.claude/skills/pr-board/SKILL.md",
+      relPath: ".claude/skills/pr-board/SKILL.md",
+      skillName: "pr-board",
+      readOnly: false,
+      scope: { kind: "global" },
+      kind: "skill_file",
+    },
+    touches: 14,
+    reads: 12,
+    sessions: 9,
+    lastTouched: "2026-12-19T10:00:00.000Z",
+    byAgent: { claude: 14 },
+    sections: [
+      { idx: 0, level: 1, title: "PR Board", startLine: 1, endLine: 20 },
+      { idx: 1, level: 2, title: "Steps", startLine: 21, endLine: 60 },
+    ].map((section) => ({ ...section, reads: 0 })),
+    readMapping: { mapped: 0, assumed: 0, changedSince: 12, rangeUnknown: 0 },
+    ...overrides,
+  };
+}
+
 export function fakeClient(overrides: Partial<Record<keyof ApiClient, unknown>> = {}) {
   const client = {
     status: vi.fn(async () => ({

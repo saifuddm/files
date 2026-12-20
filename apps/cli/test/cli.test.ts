@@ -125,6 +125,8 @@ describe("commands without a running core", () => {
     expect((await json("scopes")).body).toMatchObject({ ok: true, data: expect.arrayContaining([expect.objectContaining({ key: "global" })]) });
     const usage = await json("usage", "--scope", "global");
     expect(usage.body).toMatchObject({ ok: true, data: [expect.objectContaining({ document: expect.objectContaining({ path: skill }) })] });
+    // Global documents print as ~/… (relative to the home Tripup reads), like the app's list.
+    expect((await cli("usage", "--scope", "global")).stdout).toMatch(/ ~\/\.agents\/skills\/demo\/SKILL\.md$/m);
     expect((await json("settings", "get", "effort")).body).toMatchObject({ ok: true, data: { key: "effort" } });
   });
 });

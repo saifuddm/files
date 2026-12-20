@@ -123,5 +123,24 @@ export const DocumentUsage = z.object({
   byAgent: z.partialRecord(Agent, z.number().int()),
   /** Ranged and whole reads by section of the current version (Markdown only). */
   sections: z.array(SectionUsage),
+  /**
+   * How the direct reads (`reads`) map onto `sections`: mapped + changedSince + rangeUnknown = reads.
+   * A read is mapped when it read the version on disk now, or an unknown version (before Tripup first
+   * observed the file) while no change has been observed since; `assumed` counts the latter.
+   */
+  readMapping: z.object({
+    mapped: z.number().int(),
+    /** Of `mapped`: reads of an unknown version, assumed current because the file has not changed since Tripup first saw it. */
+    assumed: z.number().int(),
+    /** Reads of another version, or of an unknown version of a file that has changed since: not placed on sections. */
+    changedSince: z.number().int(),
+    /** Reads of the current version whose line range is unknown (for example piped through other commands). */
+    rangeUnknown: z.number().int(),
+  }),
 });
 export type DocumentUsage = z.infer<typeof DocumentUsage>;
+
+/** How a catalog document is shown: `~/…` for global documents, relative to the project root for project documents. */
+export function documentLabel(document: { scope: Scope; relPath: string }): string {
+  return document.scope.kind === "global" ? `~/${document.relPath}` : document.relPath;
+}

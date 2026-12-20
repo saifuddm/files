@@ -7,8 +7,10 @@ import { VERSION_SEEN_SQL } from "./versions.ts";
  * Skills and docs (docs/ARCHITECTURE.md, UI): touches per document and agent, and reads per
  * section of the current version. The share of touches per agent is the agent skew column.
  * Read-only documents (plugins, synced) are listed only when something touched them. Reads are
- * direct reads of the document (not reads of other files in its skill); the section heatmap counts
- * only reads of the version on disk now, since its sections are that version's.
+ * direct reads of the document (not reads of other files in its skill). The section heatmap is of
+ * the version on disk now, so it counts the exact reads of that version, plus exact reads of an
+ * unknown version (before Tripup first observed the file) when no change has been observed since;
+ * `readMapping` accounts for every read the sections leave out.
  */
 export function documentUsage(db: Db, scope: Scope | null): DocumentUsage[] {
   const filter = scopeFilter(scope, "d.project_id");
@@ -45,17 +47,30 @@ export function documentUsage(db: Db, scope: Scope | null): DocumentUsage[] {
     `SELECT s.idx, s.level, s.title, s.start_line, s.end_line FROM sections s JOIN document_versions v ON v.id = s.version_id
      WHERE v.document_id = ? AND v.hash = ? ORDER BY s.idx`,
   );
+  // version: 'current' (read the version on disk now), 'assumed' (unknown version, and every
+  // observation of the file is its current content), or 'changed'.
   const readsOf = db.prepare(
-    `SELECT e.start_line, e.end_line, json_extract(e.data, '$.whole') AS whole
-     FROM document_touches t JOIN events e ON e.id = t.event_id JOIN documents d ON d.id = t.document_id
-     WHERE t.document_id = ? AND t.direct = 1 AND e.kind = 'read' AND json_extract(e.data, '$.exact') AND ${VERSION_SEEN_SQL} = d.current_hash`,
+    `SELECT r.start_line, r.end_line, r.whole, r.exact,
+       CASE WHEN r.seen = r.current_hash THEN 'current'
+            WHEN r.seen IS NULL AND NOT EXISTS (SELECT 1 FROM document_observations o WHERE o.document_id = r.document_id AND o.hash IS NOT r.current_hash)
+              THEN 'assumed'
+            ELSE 'changed' END AS version
+     FROM (SELECT e.start_line, e.end_line, json_extract(e.data, '$.whole') AS whole, coalesce(json_extract(e.data, '$.exact'), 0) AS exact,
+             ${VERSION_SEEN_SQL} AS seen, d.current_hash, d.id AS document_id
+           FROM document_touches t JOIN events e ON e.id = t.event_id JOIN documents d ON d.id = t.document_id
+           WHERE t.document_id = ? AND t.direct = 1 AND e.kind = 'read') r`,
   );
 
   const out: DocumentUsage[] = [];
   for (const doc of docs) {
     const rows = byDoc.get(doc.id) ?? [];
     if (doc.read_only === 1 && rows.length === 0) continue;
-    const reads = rows.length > 0 ? (readsOf.all(doc.id) as Array<{ start_line: number | null; end_line: number | null; whole: number }>) : [];
+    const allReads =
+      rows.length > 0
+        ? (readsOf.all(doc.id) as Array<{ start_line: number | null; end_line: number | null; whole: number; exact: number; version: "current" | "assumed" | "changed" }>)
+        : [];
+    const versioned = allReads.filter((r) => r.version !== "changed");
+    const reads = versioned.filter((r) => r.exact);
     const sections = doc.current_hash
       ? (sectionsOf.all(doc.id, doc.current_hash) as Array<{ idx: number; level: number; title: string; start_line: number; end_line: number }>)
       : [];
@@ -83,6 +98,12 @@ export function documentUsage(db: Db, scope: Scope | null): DocumentUsage[] {
         // A whole read covers every section; a ranged read the sections it overlaps.
         reads: reads.filter((r) => r.whole === 1 || (r.start_line !== null && r.start_line <= section.end_line && (r.end_line ?? Infinity) >= section.start_line)).length,
       })),
+      readMapping: {
+        mapped: reads.length,
+        assumed: reads.filter((r) => r.version === "assumed").length,
+        changedSince: allReads.length - versioned.length,
+        rangeUnknown: versioned.length - reads.length,
+      },
     });
   }
   return out;

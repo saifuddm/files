@@ -152,14 +152,35 @@ describe("HTTP API", () => {
       const detail = await client.tripup(tripup!.key);
       expect(detail.evidence[0]).toMatchObject({ agent: "claude", path: skill });
 
-      // Skills and docs: both reads of SKILL.md are direct reads, but they happened before Tripup first
-      // observed the file, so the section heatmap (of the version on disk now) does not count them.
-      const usage = (await client.usage("global")).find((u) => u.document.path === skill)!;
+      // Skills and docs: both reads of SKILL.md are direct reads from before Tripup first observed the
+      // file. It has not changed since, so they are assumed to be of this version: the ranged read
+      // (lines 1–3) lands on the section; the read past the end lands on none.
+      const usageOf = async () => (await client.usage("global")).find((u) => u.document.path === skill)!;
+      let usage = await usageOf();
       expect(usage.reads).toBe(2);
-      expect(usage.sections.map((section) => section.reads)).toEqual([0]);
-      // Once the version they read is known to be this one, the ranged read (lines 1–3) counts; the read past the end does not.
+      expect(usage.sections.map((section) => section.reads)).toEqual([1]);
+      expect(usage.readMapping).toEqual({ mapped: 2, assumed: 2, changedSince: 0, rangeUnknown: 0 });
+      // Known to be this version: the same counts, none assumed.
       core.db.exec("UPDATE document_observations SET observed_at = '2026-11-01T00:00:00.000Z'");
-      expect((await client.usage("global")).find((u) => u.document.path === skill)!.sections.map((section) => section.reads)).toEqual([1]);
+      usage = await usageOf();
+      expect(usage.sections.map((section) => section.reads)).toEqual([1]);
+      expect(usage.readMapping).toEqual({ mapped: 2, assumed: 0, changedSince: 0, rangeUnknown: 0 });
+      // A read whose line range is unknown is counted as such, not on a section.
+      core.db.exec("UPDATE events SET data = json_set(data, '$.exact', json('false')) WHERE kind = 'read' AND start_line = 1");
+      usage = await usageOf();
+      expect(usage.sections.map((section) => section.reads)).toEqual([0]);
+      expect(usage.readMapping).toEqual({ mapped: 1, assumed: 0, changedSince: 0, rangeUnknown: 1 });
+      // Known to be another version: not mapped (file changed since).
+      core.db.exec("UPDATE document_observations SET hash = 'older'");
+      core.db.exec(`INSERT INTO document_observations (document_id, observed_at, hash) SELECT id, '2999-01-01T00:00:00.000Z', current_hash FROM documents WHERE path = '${skill}'`);
+      usage = await usageOf();
+      expect(usage.sections.map((section) => section.reads)).toEqual([0]);
+      expect(usage.readMapping).toEqual({ mapped: 0, assumed: 0, changedSince: 2, rangeUnknown: 0 });
+      // Unknown version of a file that has changed since Tripup first saw it: not mapped either.
+      core.db.exec("UPDATE document_observations SET observed_at = '2998-01-01T00:00:00.000Z' WHERE hash = 'older'");
+      usage = await usageOf();
+      expect(usage.sections.map((section) => section.reads)).toEqual([0]);
+      expect(usage.readMapping).toEqual({ mapped: 0, assumed: 0, changedSince: 2, rangeUnknown: 0 });
 
       const controller = new AbortController();
       const seen: CoreEvent[] = [];

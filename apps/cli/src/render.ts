@@ -1,4 +1,4 @@
-import { scopeKey, type CoreStatus, type DocumentUsage, type FixProposal, type Followup, type FollowupDetail, type ScopeSummary, type SweepStats, type Tripup, type TripupDetail } from "@tripup/contracts";
+import { documentLabel, scopeKey, type CoreStatus, type DocumentUsage, type FixProposal, type Followup, type FollowupDetail, type ScopeSummary, type SweepStats, type Tripup, type TripupDetail } from "@tripup/contracts";
 import { ago, shortKey, table, tildify, truncate } from "./format.ts";
 
 /** Human output for each kind of API data. `--json` prints the data itself. */
@@ -100,7 +100,7 @@ export function usageText(usage: DocumentUsage[], labels: Labels): string {
       ago(u.lastTouched),
       Object.entries(u.byAgent).map(([agent, n]) => `${agent} ${n}`).join(", ") || "-",
       truncate(label(labels, scopeKey(u.document.scope)), 20),
-      tildify(u.document.path),
+      documentLabel(u.document),
     ]),
   );
 }
