@@ -83,10 +83,12 @@ export function verdictSentence(f: Followup): string {
     case "no_baseline":
       return `Only ${plural(be, "session")} met the conditions before the fix, too few to judge. ${k} of ${n} tripped since.`;
     case "working":
+      if (f.detector === "unused_skill") return "Working. Sessions load, run, or read the skill again since the fix.";
       return `Stopped. ${k} trip-up${k === 1 ? "" : "s"} in ${plural(n, "session")} since the fix, ${before}.`;
     case "failing":
       return `Not working. Agents still tripped in ${k} of ${n} sessions after the fix, ${before}.${f.nextRung ? ` The next step up is a ${FIX_KIND_LABEL[f.nextRung].toLowerCase()}.` : ""}`;
     case "watching":
+      if (f.detector === "unused_skill") return "Watching. No session has loaded, run, or read the skill since the fix; the first one that does counts as working.";
       return n === 0 ? `Watching. No session that meets the conditions has finished since the fix.` : `Watching. ${k} of ${n} sessions tripped since the fix, ${before}.`;
     case "inconclusive":
       return `Inconclusive after ${plural(n, "session")}: ${k} tripped, ${before}.`;
@@ -136,26 +138,28 @@ export function FollowupView({ followup, navigate }: { followup: FollowupDetail;
         <span>{verdictSentence(followup)}</span>
       </p>
 
-      <Section title="One square per session that met the trip-up's conditions">
-        <div className="grid gap-2">
-          <SquaresRow label="Before fix" sessions={before} waiting={0} />
-          <SquaresRow label="After fix" sessions={after} waiting={waiting} />
-        </div>
-        <div className="mt-2 flex flex-wrap gap-3 text-[11px] text-muted-fg">
-          <span className="flex items-center gap-1">
-            <Square kind="bad" />
-            Tripped
-          </span>
-          <span className="flex items-center gap-1">
-            <Square kind="ok" />
-            Clean
-          </span>
-          <span className="flex items-center gap-1">
-            <Square kind="wait" />
-            Still to watch
-          </span>
-        </div>
-      </Section>
+      {followup.detector !== "unused_skill" && (
+        <Section title="One square per session that met the trip-up's conditions">
+          <div className="grid gap-2">
+            <SquaresRow label="Before fix" sessions={before} waiting={0} />
+            <SquaresRow label="After fix" sessions={after} waiting={waiting} />
+          </div>
+          <div className="mt-2 flex flex-wrap gap-3 text-[11px] text-muted-fg">
+            <span className="flex items-center gap-1">
+              <Square kind="bad" />
+              Tripped
+            </span>
+            <span className="flex items-center gap-1">
+              <Square kind="ok" />
+              Clean
+            </span>
+            <span className="flex items-center gap-1">
+              <Square kind="wait" />
+              Still to watch
+            </span>
+          </div>
+        </Section>
+      )}
 
       <Section title="Fix strength, weakest to strongest">
         <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-fg">

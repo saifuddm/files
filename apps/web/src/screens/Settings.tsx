@@ -85,6 +85,7 @@ export function SettingsScreen() {
                   label={none}
                   line="Off"
                   ready
+                  neutral
                   selected={s[role].provider === null}
                   disabled={saving}
                   onSelect={() => save({ [role]: { provider: null, model: null } })}
@@ -125,16 +126,18 @@ export function SettingsScreen() {
             {error}
           </p>
         )}
-        <p className="hair-t m-0 max-w-[64ch] pt-4 text-xs text-pretty text-muted-fg">
-          Tripup runs the official CLI you signed in to, so your token never touches the app, and runs count against your plan's normal limits. Its own runs stay out of
-          your agent history.
-        </p>
+        <div className="hair-t pt-4">
+          <p className="m-0 max-w-[64ch] text-xs text-pretty text-muted-fg">
+            Tripup runs the official CLI you signed in to, so your token never touches the app, and runs count against your plan's normal limits. Its own runs stay out of
+            your agent history.
+          </p>
+        </div>
       </div>
     </div>
   );
 }
 
-function ProviderCard(props: { label: string; line: string; ready: boolean; title?: string; selected: boolean; disabled: boolean; onSelect: () => void }) {
+function ProviderCard(props: { label: string; line: string; ready: boolean; neutral?: boolean; title?: string; selected: boolean; disabled: boolean; onSelect: () => void }) {
   return (
     <button
       role="radio"
@@ -145,7 +148,7 @@ function ProviderCard(props: { label: string; line: string; ready: boolean; titl
       className={`focus-ring grid gap-0.5 rounded-lg bg-bg px-2.5 py-2 text-left ${props.selected ? "shadow-[0_0_0_1.5px_var(--accent)]" : "ring-hair"} ${props.disabled && !props.selected ? "opacity-60" : ""}`}
     >
       <span className={`flex items-center gap-1.5 text-xs ${props.ready ? "" : "text-muted-fg"}`}>
-        <Dot tone={props.ready ? "success" : "neutral"} />
+        <Dot tone={props.ready && !props.neutral ? "success" : "neutral"} />
         {props.label}
       </span>
       <span className="truncate text-[11px] leading-4 text-muted-fg">{props.line}</span>
