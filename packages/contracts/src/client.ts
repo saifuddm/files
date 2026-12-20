@@ -66,11 +66,13 @@ export function createApiClient(options: ApiClientOptions) {
   /**
    * Follows `/v1/events` until `signal` aborts; resolves when the stream ends. The stream is read with
    * fetch and the Authorization header (the core accepts no `?token=`), so it works in the browser
-   * where `EventSource` cannot send headers.
+   * where `EventSource` cannot send headers. `onOpen` runs once the stream is subscribed: the core
+   * replays nothing, so a caller resyncs its state then (anything after it arrives as events).
    */
-  async function events(onEvent: (event: CoreEvent) => void, signal?: AbortSignal): Promise<void> {
+  async function events(onEvent: (event: CoreEvent) => void, signal?: AbortSignal, onOpen?: () => void): Promise<void> {
     const response = await doFetch(new URL(EVENTS_PATH, options.baseUrl), { headers, signal: signal ?? null });
     if (!response.ok || !response.body) throw new ApiError("core_unavailable", `event stream failed (HTTP ${response.status})`, response.status);
+    onOpen?.();
     const decoder = new TextDecoder();
     let buffer = "";
     try {

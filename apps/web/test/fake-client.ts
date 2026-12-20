@@ -184,8 +184,9 @@ export function fakeClient(overrides: Partial<Record<keyof ApiClient, unknown>> 
       counts: { sessions: 0, sessionsPending: 0, events: 0, documents: 0, findings: 0, tripups: 0 },
     })),
     events: vi.fn(
-      (_onEvent: unknown, signal?: AbortSignal) =>
+      (_onEvent: unknown, signal?: AbortSignal, onOpen?: () => void) =>
         new Promise<void>((resolve) => {
+          onOpen?.();
           signal?.addEventListener("abort", () => resolve());
         }),
     ),

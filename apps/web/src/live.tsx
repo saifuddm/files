@@ -35,8 +35,12 @@ export function LiveProvider({ client, children }: { client: ApiClient; children
   useEffect(() => {
     const abort = new AbortController();
     let attempt = 0;
+    let opens = 0;
+    /** Counts events, so a status response older than an event that arrived meanwhile is dropped. */
+    let seq = 0;
     const onEvent = (event: CoreEvent) => {
       attempt = 0;
+      seq++;
       switch (event.type) {
         case "sweep_started":
           setSweep((s) => ({ ...s, running: true, done: 0, total: 0 }));
@@ -57,30 +61,36 @@ export function LiveProvider({ client, children }: { client: ApiClient; children
           break;
       }
     };
-    (async () => {
-      // The status call seeds the sweep state; the stream then keeps it current.
+    /**
+     * The core replays nothing, so every time the stream (re)opens: read the sweep state again, and
+     * after a reconnect reload every resource, since events may have been missed while it was down.
+     */
+    const onOpen = () => {
+      if (opens++ > 0) refresh();
+      const sent = seq;
       client
         .status()
-        .then((status) =>
-          setSweep((s) => ({
-            ...s,
+        .then((status) => {
+          if (abort.signal.aborted || seq !== sent) return; // stale: an event since is newer
+          setSweep({
             running: status.sweep.running,
             done: status.sweep.progress?.done ?? 0,
             total: status.sweep.progress?.total ?? 0,
             lastDoneAt: status.sweep.last ? new Date(Date.parse(status.sweep.last.startedAt) + status.sweep.last.elapsedMs).toISOString() : null,
             error: status.sweep.lastError,
-          })),
-        )
+          });
+        })
         .catch(() => {});
+    };
+    (async () => {
       while (!abort.signal.aborted) {
         try {
-          await client.events(onEvent, abort.signal);
+          await client.events(onEvent, abort.signal, onOpen);
         } catch {
-          // The stream dropped (core restarting, sleep): reconnect with backoff, then catch up.
+          // The stream dropped (core restarting, sleep): reconnect with backoff; onOpen catches up.
         }
         if (abort.signal.aborted) return;
         await new Promise((resolve) => setTimeout(resolve, RECONNECT_MS[Math.min(attempt++, RECONNECT_MS.length - 1)]));
-        refresh();
       }
     })();
     return () => abort.abort();

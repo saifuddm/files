@@ -184,11 +184,18 @@ describe("HTTP API", () => {
 
       const controller = new AbortController();
       const seen: CoreEvent[] = [];
-      const stream = client.events((event) => {
-        seen.push(event);
-        if (event.type === "settings_updated") controller.abort();
-      }, controller.signal);
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      let opened: () => void = () => {};
+      const open = new Promise<void>((resolve) => (opened = resolve));
+      const stream = client.events(
+        (event) => {
+          seen.push(event);
+          if (event.type === "settings_updated") controller.abort();
+        },
+        controller.signal,
+        () => opened(),
+      );
+      // Subscribed once onOpen runs: nothing broadcast after it is missed.
+      await open;
       await client.updateSettings({ effort: "low" });
       await stream;
       expect(seen).toContainEqual({ type: "settings_updated" });

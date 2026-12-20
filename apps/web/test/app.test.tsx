@@ -199,6 +199,66 @@ describe("follow-up", () => {
   });
 });
 
+describe("live state", () => {
+  it("resyncs the sweep state and reloads resources whenever the event stream reopens", async () => {
+    const idle = await fakeClient().status();
+    const scanning = { ...idle, sweep: { running: true, progress: { done: 120, total: 2706 }, last: null, lastError: null } };
+    const done = { ...idle, sweep: { running: false, progress: null, last: null, lastError: null } };
+    let opens = 0;
+    const status = vi.fn(async () => (opens > 1 ? done : scanning));
+    const events = vi.fn(async (_onEvent: unknown, signal?: AbortSignal, onOpen?: () => void) => {
+      opens++;
+      onOpen?.();
+      // The first stream drops before the sweep_done event is sent; the second stays open.
+      if (opens === 1) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        throw new Error("stream dropped");
+      }
+      await new Promise<void>((resolve) => signal?.addEventListener("abort", () => resolve()));
+    });
+    const tripups = vi.fn(async () => []);
+    renderApp(fakeClient({ status, events, tripups }));
+    expect(await screen.findByText(/Reading your sessions \(120 of 2,706 files\)/)).toBeTruthy();
+    expect(await screen.findByText(/No trip-ups in All projects/, {}, { timeout: 3000 })).toBeTruthy();
+    expect(tripups.mock.calls.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("ignores a status response older than an event that arrived meanwhile", async () => {
+    const idle = await fakeClient().status();
+    const scanning = { ...idle, sweep: { running: true, progress: { done: 1, total: 9 }, last: null, lastError: null } };
+    let answer: (value: typeof scanning) => void = () => {};
+    const status = vi.fn(() => new Promise<typeof scanning>((resolve) => (answer = resolve)));
+    const events = vi.fn(async (onEvent: (event: { type: string; stats?: unknown }) => void, signal?: AbortSignal, onOpen?: () => void) => {
+      onOpen?.();
+      onEvent({ type: "sweep_done", stats: {} });
+      await new Promise<void>((resolve) => signal?.addEventListener("abort", () => resolve()));
+    });
+    renderApp(fakeClient({ status, events, tripups: vi.fn(async () => []) }));
+    expect(await screen.findByText(/No trip-ups in All projects/)).toBeTruthy();
+    answer(scanning);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(screen.queryByText(/Reading your sessions/)).toBeNull();
+  });
+
+  it("polls a generating fix in case its completion event was missed", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      let generating = true;
+      const fixes = vi.fn(async () => [generating ? proposal({ status: "generating", kind: null, changes: [] }) : proposal()]);
+      renderApp(fakeClient({ fixes }));
+      expect(await screen.findByText(/Writing a fix with Claude Code/)).toBeTruthy();
+      generating = false;
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(await screen.findByText("Suggested fix: skill edit")).toBeTruthy();
+      const calls = fixes.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(15000);
+      expect(fixes.mock.calls.length).toBe(calls); // no polling once it is done
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe("skills and docs", () => {
   it("shows global documents as ~/… and project documents relative to the project, in the list and the detail", async () => {
     const project = documentUsage({

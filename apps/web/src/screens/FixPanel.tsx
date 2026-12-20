@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { APPLICABLE_FIX_KINDS, type FixProposal, type PromptPreview, type TripupDetail } from "@tripup/contracts";
 import type { Navigate } from "../App.tsx";
 import { day, FIX_KIND_LABEL, PROVIDER_LABEL, scopeKeyOf, tildify } from "../format.ts";
@@ -6,6 +6,8 @@ import { useLive, useResource } from "../live.tsx";
 import { Diff, Section, Spinner } from "../ui.tsx";
 
 type Busy = "prompt" | "generate" | "apply" | "revert" | null;
+
+const FIX_POLL_MS = 5000;
 
 /** The latest fix proposal for a trip-up and everything that can be done with it. */
 export function FixPanel({
@@ -27,6 +29,14 @@ export function FixPanel({
   const latest =
     fixes.data?.filter((fix) => fix.member === member).reduce<FixProposal | null>((best, fix) => (!best || fix.id > best.id ? fix : best), null) ?? null;
   const target = member ?? undefined;
+  // Completion normally arrives as a fix_updated event; while generating, poll too in case it was missed.
+  const pollId = latest?.status === "generating" ? latest.id : null;
+  const reloadFixes = fixes.reload;
+  useEffect(() => {
+    if (pollId === null) return;
+    const timer = setInterval(reloadFixes, FIX_POLL_MS);
+    return () => clearInterval(timer);
+  }, [pollId, reloadFixes]);
   const [preview, setPreview] = useState<PromptPreview | null>(null);
   const [busy, setBusy] = useState<Busy>(null);
   const [error, setError] = useState<string | null>(null);
