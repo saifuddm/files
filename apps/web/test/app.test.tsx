@@ -140,6 +140,50 @@ describe("follow-up", () => {
     expect(await screen.findByText(/The previous fix did not work/)).toBeTruthy();
   });
 
+  it("generates a stronger fix while the failing one is still applied", async () => {
+    const detail = followup();
+    const client = fakeClient({
+      followups: vi.fn(async () => [followupSummary(detail)]),
+      followup: vi.fn(async () => detail),
+      fixes: vi.fn(async () => [proposal({ status: "applied", appliedAt: "2026-12-10T10:00:00.000Z" })]),
+      fixPrompt: vi.fn(async () => ({ ...preview, acknowledged: true })),
+    });
+    renderApp(client);
+    await openSection("Follow-up");
+    await userEvent.click(await screen.findByRole("button", { name: "Try a skill edit instead" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Generate a stronger fix" }));
+    await waitFor(() => expect(client.generateFix).toHaveBeenCalledWith("g1", 7, undefined));
+    expect(client.fixPrompt).toHaveBeenCalledWith("g1", 7, undefined);
+  });
+
+  it("keeps the escalated member of a roll-up after generating", async () => {
+    const [a, b] = ["/Users/me/.agents/skills/a", "/Users/me/.agents/skills/b"];
+    const rollup = { ...globalTripup, key: "r1", detector: "unused_skill" as const, title: "2 skills unused", members: [a, b], fixPerMember: true };
+    const failing = proposal({ id: 9, tripupKey: "r1", member: b, status: "applied", appliedAt: "2026-12-10T10:00:00.000Z" });
+    let generated = false;
+    const detail = followup({ proposalId: 9, tripupKey: "r1" });
+    const client = fakeClient({
+      tripups: vi.fn(async () => [summary(globalTripup), summary(rollup)]),
+      tripup: vi.fn(async (key: string) => (key === "r1" ? rollup : globalTripup)),
+      followups: vi.fn(async () => [followupSummary(detail)]),
+      followup: vi.fn(async () => detail),
+      fix: vi.fn(async () => failing),
+      fixes: vi.fn(async () => (generated ? [failing, proposal({ id: 10, tripupKey: "r1", member: b, status: "generating", kind: null, changes: [] })] : [failing])),
+      fixPrompt: vi.fn(async () => ({ ...preview, acknowledged: true })),
+      generateFix: vi.fn(async () => {
+        generated = true;
+        return proposal({ id: 10, tripupKey: "r1", member: b, status: "generating", kind: null, changes: [] });
+      }),
+    });
+    renderApp(client);
+    await openSection("Follow-up");
+    await userEvent.click(await screen.findByRole("button", { name: "Try a skill edit instead" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Generate a stronger fix" }));
+    await waitFor(() => expect(client.generateFix).toHaveBeenCalledWith("r1", 9, b));
+    // Escalation is done; the panel stays on member b and shows its generation.
+    expect(await screen.findByText(/Writing a fix with Claude Code/)).toBeTruthy();
+  });
+
   it("says to commit and merge when no session has the fix yet", async () => {
     const detail = followup({ verdict: "not_merged", nextRung: null });
     renderApp(fakeClient({ followups: vi.fn(async () => [followupSummary(detail)]), followup: vi.fn(async () => detail) }));

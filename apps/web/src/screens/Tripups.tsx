@@ -203,7 +203,11 @@ export function TripupView({ tripup, nav, navigate }: { tripup: TripupDetail; na
         tripup={tripup}
         member={tripup.fixPerMember ? member : null}
         escalateFrom={escalateFrom}
-        onEscalationDone={() => navigate({ escalate: null })}
+        // Keep the escalated member once escalation clears (its member resource goes away with it).
+        onEscalationDone={() => {
+          setMember(member);
+          navigate({ escalate: null });
+        }}
         navigate={navigate}
       />
     </Detail>

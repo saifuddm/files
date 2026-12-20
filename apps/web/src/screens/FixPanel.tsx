@@ -147,9 +147,18 @@ export function FixPanel({
                 </button>
               </>
             )}
-            {shown?.status !== "applied" && (
-              <button className={shown?.status === "ready" ? "btn" : "btn btn-primary"} disabled={busy !== null} onClick={start}>
-                {busy === "prompt" ? "Preparing…" : latest ? (latest.status === "failed" ? "Try again" : "Generate another") : "Generate fix"}
+            {/* An applied fix that is not working (escalation from Follow-up) gets a stronger one. */}
+            {(shown?.status !== "applied" || escalateFrom !== null) && (
+              <button className={shown?.status === "ready" || shown?.status === "applied" ? "btn" : "btn btn-primary"} disabled={busy !== null} onClick={start}>
+                {busy === "prompt"
+                  ? "Preparing…"
+                  : escalateFrom !== null
+                    ? "Generate a stronger fix"
+                    : latest
+                      ? latest.status === "failed"
+                        ? "Try again"
+                        : "Generate another"
+                      : "Generate fix"}
               </button>
             )}
           </div>
