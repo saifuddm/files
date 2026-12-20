@@ -2,6 +2,7 @@ import { basename, join } from "node:path";
 import { FIX_LADDER, type FixKind, type TripupDetail } from "@tripup/contracts";
 import type { Db } from "../db/open.ts";
 import { readTextOrNull } from "../fs.ts";
+import { missingLinks } from "../tripups/missing-links.ts";
 
 /**
  * The `fix` prompt (docs/ARCHITECTURE.md, Fixes): the trip-up, its evidence, the current content of
@@ -47,14 +48,10 @@ export function promptContext(db: Db, tripup: TripupDetail): PromptContext {
   const skillFiles: string[] = [];
   if (tripup.detector === "missing_file") {
     // The missing paths are the members; files of the skill that mention one by name hold the stale reference.
-    const names = tripup.members.map((member) => basename(member));
-    const rows = db
-      .prepare("SELECT path FROM documents WHERE skill_dir = (SELECT skill_dir FROM documents WHERE id = ?) AND gone_at IS NULL AND read_only = 0 ORDER BY path")
-      .all(tripup.document?.id ?? -1) as Array<{ path: string }>;
-    for (const row of rows) {
-      skillFiles.push(row.path);
-      const text = readTextOrNull(row.path) ?? "";
-      if (names.some((name) => text.includes(name))) add(row.path);
+    for (const file of missingLinks(db, tripup.document?.id ?? null, tripup.members).files) {
+      if (file.readOnly) continue;
+      skillFiles.push(file.path);
+      if (file.mentions.length > 0) add(file.path);
     }
   }
   for (const loaded of tripup.ruleLoadedIn) add(loaded.path);

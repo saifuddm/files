@@ -148,7 +148,7 @@ function missingFile(session: DetectSession, index: CatalogIndex): FindingDraft[
     const skill = index.skillFor(event.path, session);
     if (!skill?.skillMd || index.documentFor(event.path, session)) continue;
     const subject = skill.scope === "global" ? skill.dir : (skill.relDir ?? skill.dir);
-    hits.push({ event, doc: skill.skillMd, subject, title: `Skill ${skill.name} points at files that do not exist`, member: skillSubjectPath(index, skill, event.path, session) });
+    hits.push({ event, doc: skill.skillMd, subject, title: `Agents read files in skill ${skill.name} that do not exist`, member: skillSubjectPath(index, skill, event.path, session) });
   }
   const findings = grouped(session, "missing_file", hits);
   for (const finding of findings) {

@@ -1,6 +1,8 @@
 import type { Agent, DetectorName, EvidenceItem, ProjectCount, Scope, ScopeSummary, Tripup, TripupDetail, TripupDocument } from "@tripup/contracts";
 import type { Db } from "../db/open.ts";
+import { basename } from "node:path";
 import { readTextOrNull } from "../fs.ts";
+import { missingLinks } from "./missing-links.ts";
 import { ruleTokens } from "../detect/corrections.ts";
 import { UNUSED_SKILL_WINDOW_DAYS, UNUSED_SKILLS_SUBJECT, type UnusedSkillMember } from "../detect/unused-skill.ts";
 import { VERSION_SEEN_SQL } from "./versions.ts";
@@ -16,7 +18,7 @@ const EXPLANATIONS: Record<DetectorName, string> = {
   read_past_end:
     "The agent asked for lines past the end of this document and got nothing back (the tool result says so). It is following a line number or range that no longer exists, usually from a reference elsewhere or from an older version.",
   missing_file:
-    "The agent tried to read a file inside this skill and the tool result said it does not exist. The skill (or something it links to) points at a file that is not there.",
+    "The agent tried to read files inside this skill and the tool result said they do not exist.",
   reread_loop:
     "The agent read the same range of this document three or more times in one transcript, with no edit to it, no compaction, and no new user message in between. It is not keeping what it read.",
   unused_skill:
@@ -92,12 +94,26 @@ export function getTripup(db: Db, key: string): TripupDetail | null {
   const members = [...new Set(findings.flatMap((f) => ((f.data ? JSON.parse(f.data) : {}) as { members?: string[] }).members ?? []))];
   return {
     ...tripup,
-    explanation: EXPLANATIONS[tripup.detector],
+    explanation: tripup.detector === "missing_file" ? missingFileExplanation(db, tripup.document?.id ?? null, members) : EXPLANATIONS[tripup.detector],
     evidence: evidence(db, eventIds),
     ruleLoadedIn: tripup.detector === "repeated_correction" ? ruleLoadedIn(db, key, tripup.subject) : [],
     members,
     fixPerMember: tripup.detector === "unused_skill" && tripup.subject === UNUSED_SKILLS_SUBJECT && tripup.applicable,
   };
+}
+
+/** missing_file: whether the skill links to the missing files (a stale link to fix) or agents guessed them (add an index). */
+function missingFileExplanation(db: Db, skillDocumentId: number | null, members: string[]): string {
+  const { linked, guessed } = missingLinks(db, skillDocumentId, members);
+  const list = (paths: string[]) => paths.map((p) => basename(p)).join(", ");
+  const parts = [EXPLANATIONS.missing_file];
+  if (linked.length > 0) parts.push(`The skill links to ${list(linked)} (one of its files names ${linked.length === 1 ? "it" : "them"}), so the link is stale: point it at the right file or remove it.`);
+  if (guessed.length > 0) {
+    parts.push(
+      `Nothing in the skill names ${list(guessed)}: the agent guessed ${guessed.length === 1 ? "that path" : "those paths"}. Editing links will not help; a short list of the skill's files in SKILL.md would.`,
+    );
+  }
+  return parts.join(" ");
 }
 
 /**

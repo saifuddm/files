@@ -177,7 +177,7 @@ function claudeTranscript(cwd: string, sid: string, calls: Array<{ id: string; n
 }
 
 describe("missing files under symlinked directories", () => {
-  it("match the skill's real directory", async () => {
+  it("match the skill's real directory, and say which missing files the skill links to and which were guessed", async () => {
     const home = tempDir();
     gitRepo(join(home, "repo"));
     const demo = join(home, ".agents", "skills", "demo");
@@ -188,7 +188,10 @@ describe("missing files under symlinked directories", () => {
     const sid = "5e55a0b1-3333-4333-8333-333333333333";
     write(
       join(home, ".claude", "projects", "-repo", `${sid}.jsonl`),
-      claudeTranscript(join(home, "repo"), sid, [{ id: "toolu_gone", name: "Read", input: { file_path: gone }, result: "<tool_use_error>File does not exist.</tool_use_error>", isError: true }]),
+      claudeTranscript(join(home, "repo"), sid, [
+        { id: "toolu_gone", name: "Read", input: { file_path: gone }, result: "<tool_use_error>File does not exist.</tool_use_error>", isError: true },
+        { id: "toolu_guess", name: "Read", input: { file_path: join(demo, "lock-optimistic.md") }, result: "<tool_use_error>File does not exist.</tool_use_error>", isError: true },
+      ]),
     );
     const core = await startCore({ home, dataDir: tempDir() }, { watch: false, intervalMs: 0, initialSweep: false, classify: false, providers: fakeProviders() });
     try {
@@ -196,7 +199,12 @@ describe("missing files under symlinked directories", () => {
       await client.scan();
       const tripups = (await client.tripups("global")).filter((t) => t.detector === "missing_file");
       expect(tripups).toEqual([expect.objectContaining({ subject: realpathSync(demo) })]);
-      expect((await client.tripup(tripups[0]!.key)).members).toEqual([join(realpathSync(demo), "references", "gone.md")]);
+      const detail = await client.tripup(tripups[0]!.key);
+      expect(detail.members).toEqual([join(realpathSync(demo), "lock-optimistic.md"), join(realpathSync(demo), "references", "gone.md")]);
+      expect(detail.title).toBe("Agents read files in skill demo that do not exist");
+      // SKILL.md names gone.md (a stale link); nothing names lock-optimistic.md (a guess).
+      expect(detail.explanation).toContain("The skill links to gone.md (one of its files names it), so the link is stale");
+      expect(detail.explanation).toContain("Nothing in the skill names lock-optimistic.md: the agent guessed that path.");
     } finally {
       await core.close();
     }

@@ -344,7 +344,7 @@ describe("fix prompt", () => {
       detector: "missing_file",
       scope: { kind: "global" },
       subject: skillDir,
-      title: "Skill demo points at files that do not exist",
+      title: "Agents read files in skill demo that do not exist",
       document: { id: 1, path: files.skill, relPath: "x", skillName: "demo", readOnly: false },
       sessions: 1,
       findings: 1,
