@@ -56,6 +56,14 @@ describe("trip-ups", () => {
     expect(await screen.findByText(/No trip-ups in All projects · global skills/)).toBeTruthy();
   });
 
+  it("says it is still reading sessions on first launch instead of 'no trip-ups'", async () => {
+    const idle = await fakeClient().status();
+    const scanning = { ...idle, sweep: { running: true, progress: { done: 120, total: 2706 }, last: null, lastError: null } };
+    renderApp(fakeClient({ tripups: vi.fn(async () => []), status: vi.fn(async () => scanning) }));
+    expect(await screen.findByText(/Reading your sessions \(120 of 2,706 files\)/)).toBeTruthy();
+    expect(screen.queryByText(/No trip-ups in/)).toBeNull();
+  });
+
   it("shows a loading state, then an error with a retry", async () => {
     let fail = true;
     const tripups = vi.fn(async () => {

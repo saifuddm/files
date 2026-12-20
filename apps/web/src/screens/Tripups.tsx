@@ -1,11 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
 import type { Tripup, TripupDetail } from "@tripup/contracts";
 import type { Nav, Navigate } from "../App.tsx";
-import { AGENT_LABEL, agentsLabel, day, DETECTOR_LABEL, plural, scopeTag, tildify } from "../format.ts";
-import { useResource } from "../live.tsx";
+import { AGENT_LABEL, agentsLabel, count, day, DETECTOR_LABEL, plural, scopeTag, tildify } from "../format.ts";
+import { useLive, useResource } from "../live.tsx";
 import { useScopes } from "../resources.ts";
 import { scopeLabel } from "../Toolbar.tsx";
-import { Detail, DetailTitle, Failed, ListItem, ListPane, Loading, Notice, Section } from "../ui.tsx";
+import { Detail, DetailTitle, Failed, ListItem, ListPane, Loading, Notice, Section, Spinner } from "../ui.tsx";
 import { FixPanel } from "./FixPanel.tsx";
 
 export const sortTripups = (tripups: readonly Tripup[]) =>
@@ -58,6 +58,17 @@ export function TripupsScreen({ nav, navigate }: { nav: Nav; navigate: Navigate 
 }
 
 function EmptyTripups({ scope }: { scope: string }) {
+  const { sweep } = useLive();
+  if (sweep.running) {
+    return (
+      <Notice>
+        <span className="flex items-center gap-2" role="status">
+          <Spinner label="Reading sessions" />
+          Reading your sessions{sweep.total > 0 ? ` (${count(sweep.done)} of ${count(sweep.total)} files)` : ""}. Trip-ups show up here as soon as they are found.
+        </span>
+      </Notice>
+    );
+  }
   return (
     <Notice>
       No trip-ups in {scope}. Tripup checks every session once it has been idle for 30 minutes, so new trip-ups show up here as your agents work.
