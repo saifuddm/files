@@ -86,6 +86,19 @@ describe("ProjectResolver", () => {
     });
   });
 
+  it("does not reuse a remote fallback for the same cwd with another remote", () => {
+    const home = tempDir();
+    const a = join(home, "a");
+    const b = join(home, "b");
+    const remotes = new Map([
+      [normalizeRemote("git@github.com:me/a.git"), a],
+      [normalizeRemote("git@github.com:me/b.git"), b],
+    ]);
+    const resolver = new ProjectResolver(home);
+    expect(resolver.resolve("/nowhere/x", "git@github.com:me/a.git", remotes)?.project).toBe(a);
+    expect(resolver.resolve("/nowhere/x", "git@github.com:me/b.git", remotes)?.project).toBe(b);
+  });
+
   it("never caches a failure", () => {
     const home = tempDir();
     const parent = join(home, ".t3", "worktrees", "App");

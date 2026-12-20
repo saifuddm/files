@@ -19,6 +19,7 @@ export interface SourceFileRow {
   state: string | null;
   parse_errors: number;
   filter_counts: string;
+  error: string | null;
   gone_at: string | null;
 }
 
@@ -57,28 +58,35 @@ export class IngestStore {
       ),
       touchFile: db.prepare("UPDATE source_files SET size = ?, mtime_ms = ?, gone_at = NULL WHERE id = ?"),
       markGone: db.prepare("UPDATE source_files SET gone_at = ? WHERE id = ? AND gone_at IS NULL"),
-      markError: db.prepare("UPDATE source_files SET error = ?, size = ?, mtime_ms = ?, inode = ? WHERE id = ?"),
+      // Only the error: the stat fields stay at the last complete read, so the file is retried next sweep.
+      markError: db.prepare("UPDATE source_files SET error = ? WHERE id = ?"),
       sessionByKey: db.prepare("SELECT id, cwd, cwd_from_main, git_remote, project_status FROM sessions WHERE agent = ? AND external_id = ?"),
       insertSession: db.prepare(
         "INSERT INTO sessions (agent, external_id, cwd, cwd_from_main, git_remote, project_status) VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
       ),
+      // A new cwd means a new root: the session's document capture is redone for it.
       updateSessionCwd: db.prepare(
-        "UPDATE sessions SET cwd = ?, cwd_from_main = ?, project_status = ?, project_id = NULL, project_via = NULL, root = NULL WHERE id = ?",
+        `UPDATE sessions SET cwd = ?, cwd_from_main = ?, project_status = ?, project_id = NULL, project_via = NULL, root = NULL,
+           documents_captured_at = NULL WHERE id = ?`,
       ),
+      deleteSessionDocs: db.prepare("DELETE FROM session_documents WHERE session_id = ?"),
       updateSessionRemote: db.prepare("UPDATE sessions SET git_remote = ? WHERE id = ? AND git_remote IS NULL"),
-      touchSession: db.prepare(
-        `UPDATE sessions SET started_at = CASE WHEN started_at IS NULL OR started_at > ? THEN ? ELSE started_at END,
-           last_event_at = CASE WHEN last_event_at IS NULL OR last_event_at < ? THEN ? ELSE last_event_at END WHERE id = ?`,
+      sessionBounds: db.prepare(
+        `UPDATE sessions SET started_at = (SELECT min(ts) FROM events WHERE session_id = ?1),
+           last_event_at = (SELECT max(ts) FROM events WHERE session_id = ?1) WHERE id = ?1`,
       ),
       insertEvent: db.prepare(
         `INSERT INTO events (source_file_id, line_offset, seq, session_id, kind, ts, tool, call_id, dedupe_key, is_replay, path, start_line, end_line, data)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (dedupe_key) WHERE dedupe_key IS NOT NULL DO UPDATE SET
            source_file_id = excluded.source_file_id, line_offset = excluded.line_offset, seq = excluded.seq,
-           session_id = excluded.session_id, ts = excluded.ts, is_replay = 0, data = excluded.data,
+           session_id = excluded.session_id, kind = excluded.kind, ts = excluded.ts, tool = excluded.tool,
+           call_id = excluded.call_id, is_replay = 0, path = excluded.path, start_line = excluded.start_line,
+           end_line = excluded.end_line, data = excluded.data,
            result_lines = NULL, result_evidence = NULL, result_error = NULL, exit_code = NULL
          WHERE events.is_replay = 1 AND excluded.is_replay = 0`,
       ),
+      replayOwner: db.prepare("SELECT session_id FROM events WHERE dedupe_key = ? AND is_replay = 1"),
       eventsByCall: db.prepare("SELECT id, kind, path, data FROM events WHERE call_id = ?"),
       toolByCall: db.prepare("SELECT tool FROM events WHERE call_id = ? AND tool IS NOT NULL AND kind != 'tool_error' LIMIT 1"),
       applyResult: db.prepare("UPDATE events SET result_lines = ?, result_evidence = ?, result_error = ?, exit_code = ? WHERE id = ?"),
@@ -125,8 +133,13 @@ export class IngestStore {
     this.statements.markGone.run(now, id);
   }
 
-  markError(id: number, message: string, stat: { size: number; mtimeMs: number; inode: number }) {
-    this.statements.markError.run(message.slice(0, 1000), stat.size, stat.mtimeMs, stat.inode, id);
+  markError(id: number, message: string) {
+    this.statements.markError.run(message.slice(0, 1000), id);
+  }
+
+  /** The tool of a stored call (for results whose call was ingested in an earlier sweep). */
+  toolOfCall(callId: string): string | null {
+    return (this.statements.toolByCall.get(callId) as { tool: string } | undefined)?.tool ?? null;
   }
 
   /**
@@ -149,6 +162,7 @@ export class IngestStore {
     if (state.cwd && state.cwd !== row.cwd && (row.cwd === null || (fromMain && !row.cwd_from_main))) {
       status = statusFor(state.cwd);
       this.statements.updateSessionCwd.run(state.cwd, fromMain ? 1 : 0, status, row.id);
+      this.statements.deleteSessionDocs.run(row.id);
     }
     if (state.gitRemote && !row.git_remote) this.statements.updateSessionRemote.run(state.gitRemote, row.id);
     return { id: row.id, ignored: status === "ignored" };
@@ -158,12 +172,23 @@ export class IngestStore {
     return cwd === this.ignoredCwdPrefix.slice(0, -1) || cwd.startsWith(this.ignoredCwdPrefix);
   }
 
-  touchSession(id: number, minTs: string, maxTs: string) {
-    this.statements.touchSession.run(minTs, minTs, maxTs, maxTs, id);
+  /** Recomputes a session's first and last event time from its stored events. */
+  updateSessionBounds(id: number) {
+    this.statements.sessionBounds.run(id);
   }
 
-  /** Inserts one line's events; returns how many were stored (duplicates of other files are dropped). */
-  insertEvents(sourceFileId: number, sessionId: number, lineOffset: number, drafts: EventDraft[], agent: Agent): { inserted: number; invalid: number } {
+  /**
+   * Inserts one line's events; returns how many were stored (duplicates of other files are dropped)
+   * and adds to `touched` every session that gained or lost events (a promoted replay moves an event).
+   */
+  insertEvents(
+    sourceFileId: number,
+    sessionId: number,
+    lineOffset: number,
+    drafts: EventDraft[],
+    agent: Agent,
+    touched: Set<number>,
+  ): { inserted: number; invalid: number } {
     let inserted = 0;
     let invalid = 0;
     drafts.forEach((draft, seq) => {
@@ -177,6 +202,11 @@ export class IngestStore {
       if (e.kind === "tool_error" && e.tool === null && e.callId) {
         e.tool = (this.statements.toolByCall.get(e.callId) as { tool: string } | undefined)?.tool ?? null;
       }
+      const key = dedupeKey === null ? null : `${agent}:${dedupeKey}`;
+      if (key !== null && !replay) {
+        const owner = this.statements.replayOwner.get(key) as { session_id: number } | undefined;
+        if (owner) touched.add(owner.session_id);
+      }
       const path = "path" in e ? e.path : null;
       const startLine = e.kind === "read" ? e.startLine : null;
       const endLine = e.kind === "read" ? e.endLine : null;
@@ -189,7 +219,7 @@ export class IngestStore {
         e.ts,
         e.tool,
         e.callId,
-        dedupeKey === null ? null : `${agent}:${dedupeKey}`,
+        key,
         replay ? 1 : 0,
         path,
         startLine,
@@ -197,6 +227,7 @@ export class IngestStore {
         JSON.stringify(e),
       );
       inserted += Number(result.changes);
+      if (result.changes > 0) touched.add(sessionId);
     });
     return { inserted, invalid };
   }

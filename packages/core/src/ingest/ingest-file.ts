@@ -3,6 +3,7 @@ import { transaction } from "../db/open.ts";
 import type { AdapterEnv, LineAdapter, RecordOutput, TranscriptState } from "./adapter.ts";
 import { ANTIGRAVITY_PARSER_VERSION, readAntigravity } from "./antigravity.ts";
 import { completeLines } from "./lines.ts";
+import { evidenceText } from "./results.ts";
 import type { IngestStore, SourceFileRow } from "./store.ts";
 
 /** A source file found on disk by discovery. */
@@ -26,22 +27,30 @@ const BATCH_LINES = 2000;
 const BATCH_BYTES = 16 << 20;
 const PREFIX_BYTES = 400;
 
-/** Does the file need reading? (docs/ARCHITECTURE.md, Ingest identity rules) */
+/**
+ * Does the file need reading? (docs/ARCHITECTURE.md, Ingest identity rules) `size` and `mtime_ms` are
+ * recorded only when a read reached the end of the file, so a read that was interrupted or failed
+ * leaves them stale and the file is read again.
+ */
 export function needsIngest(file: DiscoveredFile, row: SourceFileRow | undefined, parserVersion: number): boolean {
   if (!row) return true;
   if (row.parser_version !== parserVersion || row.inode !== file.inode) return true;
   if (row.size !== file.size || row.mtime_ms !== file.mtimeMs) return true;
-  return row.gone_at !== null;
+  return row.gone_at !== null || row.error !== null;
 }
 
-function mustRestart(file: DiscoveredFile, row: SourceFileRow, parserVersion: number, wholeFileFormat: boolean): boolean {
-  if (row.parser_version !== parserVersion || row.inode !== file.inode || file.size < row.consumed_offset) return true;
-  return wholeFileFormat && (row.size !== file.size || row.mtime_ms !== file.mtimeMs);
+function mustRestart(file: DiscoveredFile, row: SourceFileRow, parserVersion: number): boolean {
+  return row.parser_version !== parserVersion || row.inode !== file.inode || file.size < row.consumed_offset;
 }
 
 /**
- * Accumulates adapter output for one source file and writes it in batches. Each batch is one
- * transaction that also records the consumed offset, so a crash never loses or duplicates lines.
+ * Accumulates adapter output for one source file and writes it to the database.
+ *
+ * Appending (new lines of a file read before, or a first read): batches are written as they fill,
+ * each in one transaction that also records the consumed offset, so a crash never loses or
+ * duplicates lines. Replacing (a re-read from the start of a file that has events, and every .zst
+ * read): the output is held until the end of the file and swapped in with one transaction, so a
+ * failed re-read leaves the previous events in place.
  */
 class FileWriter {
   private sessionId: number | null;
@@ -58,22 +67,35 @@ class FileWriter {
   private readonly parserVersion: number;
   private readonly file: DiscoveredFile;
   private readonly state: TranscriptState;
+  private readonly replace: boolean;
 
-  constructor(store: IngestStore, row: SourceFileRow, agent: Agent, parserVersion: number, file: DiscoveredFile, state: TranscriptState) {
+  constructor(
+    store: IngestStore,
+    row: SourceFileRow,
+    agent: Agent,
+    parserVersion: number,
+    file: DiscoveredFile,
+    state: TranscriptState,
+    replace: boolean,
+  ) {
     this.store = store;
     this.row = row;
     this.agent = agent;
     this.parserVersion = parserVersion;
     this.file = file;
     this.state = state;
-    this.sessionId = row.session_id;
-    this.parseErrors = row.parse_errors;
-    this.filterCounts = JSON.parse(row.filter_counts) as FilterCounts;
+    this.replace = replace;
+    this.sessionId = replace ? null : row.session_id;
+    this.parseErrors = replace ? 0 : row.parse_errors;
+    this.filterCounts = replace ? {} : (JSON.parse(row.filter_counts) as FilterCounts);
   }
 
   add(offset: number, out: RecordOutput, bytes: number) {
     if (out.filtered) this.filterCounts[out.filtered] = (this.filterCounts[out.filtered] ?? 0) + 1;
-    if (out.events.length > 0 || out.results.length > 0) this.batch.push({ offset, out });
+    if (out.events.length > 0 || out.results.length > 0) {
+      for (const result of out.results) result.text = evidenceText(result.text);
+      this.batch.push({ offset, out });
+    }
     this.batchBytes += bytes;
   }
 
@@ -86,35 +108,36 @@ class FileWriter {
     this.result.parseErrors++;
   }
 
+  /** An appending writer flushes when its batch is full; a replacing writer holds everything. */
   get full() {
-    return this.batch.length >= BATCH_LINES || this.batchBytes >= BATCH_BYTES;
+    return !this.replace && (this.batch.length >= BATCH_LINES || this.batchBytes >= BATCH_BYTES);
   }
 
-  flush(consumedOffset: number) {
+  /** Writes the batch. `complete`: the read reached the end of the file, so its stat is recorded. */
+  flush(consumedOffset: number, complete: boolean) {
     const now = new Date().toISOString();
     transaction(this.store.db, () => {
+      const touched = new Set<number>();
+      if (this.replace) {
+        if (this.row.session_id !== null) touched.add(this.row.session_id);
+        this.store.resetSourceFile(this.row.id);
+      }
       this.syncSession();
-      let minTs: string | null = null;
-      let maxTs: string | null = null;
       if (this.sessionId !== null && !this.ignored) {
         for (const { offset, out } of this.batch) {
-          const { inserted, invalid } = this.store.insertEvents(this.row.id, this.sessionId, offset, out.events, this.agent);
+          const { inserted, invalid } = this.store.insertEvents(this.row.id, this.sessionId, offset, out.events, this.agent, touched);
           this.result.eventsInserted += inserted;
           this.parseErrors += invalid;
           this.result.parseErrors += invalid;
-          for (const event of out.events) {
-            if (minTs === null || event.ts < minTs) minTs = event.ts;
-            if (maxTs === null || event.ts > maxTs) maxTs = event.ts;
-          }
           for (const result of out.results) this.store.applyResult(result);
         }
-        if (minTs !== null && maxTs !== null) this.store.touchSession(this.sessionId, minTs, maxTs);
       }
+      for (const id of touched) this.store.updateSessionBounds(id);
       this.store.saveProgress(
         this.row.id,
         {
-          size: this.file.size,
-          mtimeMs: this.file.mtimeMs,
+          size: complete ? this.file.size : this.row.size,
+          mtimeMs: complete ? this.file.mtimeMs : this.row.mtime_ms,
           inode: this.file.inode,
           consumedOffset,
           parserVersion: this.parserVersion,
@@ -151,25 +174,28 @@ export async function ingestJsonl<S extends TranscriptState>(
   env: AdapterEnv,
 ): Promise<FileIngestResult> {
   const zstd = file.path.endsWith(".zst");
-  let row = store.sourceFile(file.path, file.agent, file.role);
+  const row = store.sourceFile(file.path, file.agent, file.role);
+  let start: number;
   let state: S;
-  if (mustRestart(file, row, adapter.parserVersion, zstd) || row.state === null) {
-    transaction(store.db, () => store.resetSourceFile(row.id));
-    row = { ...row, consumed_offset: 0, parse_errors: 0, filter_counts: "{}", session_id: null };
+  if (zstd || mustRestart(file, row, adapter.parserVersion) || row.state === null) {
+    start = 0;
     state = adapter.initialState(file.path);
-  } else if (zstd || file.size === row.consumed_offset) {
-    // Unchanged (a changed .zst always restarts above), or only the mtime moved.
+  } else if (file.size === row.consumed_offset) {
+    // Only the mtime moved.
     store.touchSourceFile(row.id, file.size, file.mtimeMs);
     return { bytesRead: 0, eventsInserted: 0, parseErrors: 0 };
   } else {
+    start = row.consumed_offset;
     state = JSON.parse(row.state) as S;
   }
 
   for (let attempt = 0; attempt < 2; attempt++) {
-    const writer = new FileWriter(store, row, adapter.agent, adapter.parserVersion, file, state);
-    let consumed = row.consumed_offset;
+    // A read from the start replaces what the file had; .zst files cannot resume, so always replace.
+    const replace = zstd || (start === 0 && row.consumed_offset > 0) || attempt > 0;
+    const writer = new FileWriter(store, row, adapter.agent, adapter.parserVersion, file, state, replace);
+    let consumed = start;
     let restart = false;
-    for await (const line of completeLines(file.path, row.consumed_offset, zstd)) {
+    for await (const line of completeLines(file.path, start, zstd)) {
       consumed = line.offset + line.bytes.length + 1;
       if (line.bytes.length > 0) {
         const prefix = line.bytes.toString("latin1", 0, Math.min(line.bytes.length, PREFIX_BYTES));
@@ -190,26 +216,24 @@ export async function ingestJsonl<S extends TranscriptState>(
           writer.add(line.offset, out, line.bytes.length + 1);
         }
       }
-      if (writer.full) writer.flush(consumed);
+      if (writer.full) writer.flush(consumed, false);
     }
     if (!restart) {
-      writer.flush(consumed);
+      writer.flush(consumed, true);
       return writer.result;
     }
-    transaction(store.db, () => store.resetSourceFile(row.id));
-    row = { ...row, consumed_offset: 0, parse_errors: 0, filter_counts: "{}", session_id: null };
+    // The adapter keeps its state (it learned the file's mode) and reads again from the start.
+    start = 0;
   }
   throw new Error("adapter asked to re-read the file twice");
 }
 
-/** Reads an Antigravity conversation database (whole file, through a copy). */
+/** Reads an Antigravity conversation database (whole file, through a copy) and replaces its events. */
 export function ingestAntigravity(store: IngestStore, file: DiscoveredFile, env: AdapterEnv): FileIngestResult {
   const conversation = readAntigravity(file.path, env, new Date(file.mtimeMs).toISOString());
-  let row = store.sourceFile(file.path, file.agent, file.role);
-  transaction(store.db, () => store.resetSourceFile(row.id));
-  row = { ...row, consumed_offset: 0, parse_errors: 0, filter_counts: "{}", session_id: null };
-  const writer = new FileWriter(store, row, "antigravity", ANTIGRAVITY_PARSER_VERSION, file, conversation.state);
+  const row = store.sourceFile(file.path, file.agent, file.role);
+  const writer = new FileWriter(store, row, "antigravity", ANTIGRAVITY_PARSER_VERSION, file, conversation.state, true);
   for (const step of conversation.steps) writer.add(step.idx, { events: step.events, results: [] }, 0);
-  writer.flush(file.size);
+  writer.flush(file.size, true);
   return { bytesRead: file.size, eventsInserted: writer.result.eventsInserted, parseErrors: writer.result.parseErrors };
 }

@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { parseToolCall } from "../src/ingest/antigravity.ts";
+import { discoverSources } from "../src/ingest/discover.ts";
 import { gitRepo, newSweeper, tempDir, write } from "./helpers.ts";
 
 // Minimal protobuf encoding, enough to build payloads shaped like Antigravity's step_type 132 rows.
@@ -68,5 +69,15 @@ describe("Antigravity adapter", () => {
       { kind: "exec", path: null, start_line: null, end_line: null, ts: "2026-12-03T12:00:00.000Z", line_offset: 4 },
       { kind: "read", path: join(home, "repo", "README.md"), start_line: null, end_line: null, ts: "2026-12-03T12:00:00.000Z", line_offset: 4 },
     ]);
+  });
+
+  it("counts the -wal file in the database's fingerprint", () => {
+    const home = tempDir();
+    const path = join(home, ".gemini", "antigravity", "conversations", "c.db");
+    write(path, "db");
+    const before = discoverSources(home)[0]!;
+    write(`${path}-wal`, "a commit");
+    const after = discoverSources(home)[0]!;
+    expect(after.size).toBe(before.size + "a commit".length);
   });
 });

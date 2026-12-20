@@ -83,7 +83,7 @@ export function normalizeRemote(url: string): string {
 }
 
 /**
- * Resolution with caches. Successes are cached per cwd for the resolver's lifetime; failures are
+ * Resolution with caches. Git resolutions of existing cwds are cached for the resolver's lifetime; inferred ones and failures are
  * never cached. Sibling scans are cached per parent until `newSweep()`.
  */
 export class ProjectResolver {
@@ -104,7 +104,9 @@ export class ProjectResolver {
     const cached = this.resolved.get(cwd);
     if (cached) return cached;
     const result = this.resolveUncached(cwd, gitRemote, knownRemotes);
-    if (result) this.resolved.set(cwd, result);
+    // Only a git answer for an existing cwd depends on the cwd alone. Inferred answers (ancestor,
+    // siblings, remote) depend on the session's remote and on what exists now, so they are recomputed.
+    if (result?.via === "git") this.resolved.set(cwd, result);
     return result;
   }
 

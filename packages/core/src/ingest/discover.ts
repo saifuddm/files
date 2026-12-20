@@ -29,7 +29,16 @@ export function discoverSources(home: string): DiscoveredFile[] {
         const stat = statOrNull(path);
         if (!stat?.isFile()) continue;
         const subagent = agent === "claude" && path.includes(`${sep}subagents${sep}`);
-        files.push({ path, agent, role: subagent ? "subagent" : "main", size: stat.size, mtimeMs: stat.mtimeMs, inode: stat.ino });
+        // Antigravity commits land in the -wal file first: it is part of the database's fingerprint.
+        const wal = agent === "antigravity" ? statOrNull(`${path}-wal`) : null;
+        files.push({
+          path,
+          agent,
+          role: subagent ? "subagent" : "main",
+          size: stat.size + (wal?.size ?? 0),
+          mtimeMs: Math.max(stat.mtimeMs, wal?.mtimeMs ?? 0),
+          inode: stat.ino,
+        });
       }
     }
   }

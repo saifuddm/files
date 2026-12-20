@@ -1,7 +1,9 @@
-import { appendFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { openDatabase } from "../src/db/open.ts";
+import { claudeAdapter } from "../src/ingest/claude.ts";
+import { completeLines } from "../src/ingest/lines.ts";
 import { DB_FILE_NAME } from "../src/paths.ts";
 import { fixture, gitRepo, newSweeper, tempDir, write } from "./helpers.ts";
 
@@ -89,7 +91,7 @@ describe("incremental ingest", () => {
     const { stats } = await sweeper.sweep();
     expect(stats.filesIngested).toBe(1);
     expect(eventKeys(all)).toEqual(before);
-    expect(all("SELECT parser_version FROM source_files")).toEqual([{ parser_version: 1 }]);
+    expect(all("SELECT parser_version FROM source_files")).toEqual([{ parser_version: claudeAdapter.parserVersion }]);
   });
 
   it("skips files that did not change", async () => {
@@ -99,5 +101,42 @@ describe("incremental ingest", () => {
     await sweeper.sweep();
     const { stats } = await sweeper.sweep();
     expect(stats.filesIngested).toBe(0);
+  });
+});
+
+describe("ingest failures", () => {
+  it("fails a missing .zst file with an error instead of crashing", async () => {
+    const lines = completeLines(join(tempDir(), "gone.jsonl.zst"), 0, true);
+    await expect(lines.next()).rejects.toThrow(/ENOENT/);
+  });
+
+  it("retries a file that failed instead of treating it as read", async () => {
+    const { home, lines, path } = setup();
+    write(path, lines.join("\n") + "\n");
+    chmodSync(path, 0o000);
+    const { sweeper, get } = newSweeper(home);
+    const failed = await sweeper.sweep();
+    expect(failed.stats.filesFailed).toBe(1);
+    chmodSync(path, 0o644);
+    const { stats } = await sweeper.sweep();
+    expect(stats.filesIngested).toBe(1);
+    expect(get<{ n: number }>("SELECT count(*) AS n FROM events").n).toBeGreaterThan(1);
+    expect(get("SELECT error FROM source_files")).toEqual({ error: null });
+  });
+
+  it("keeps a file's events when its re-read from the start fails", async () => {
+    const { home, lines, path } = setup();
+    write(path, lines.join("\n") + "\n");
+    const { sweeper, get } = newSweeper(home);
+    await sweeper.sweep();
+    const count = get<{ n: number }>("SELECT count(*) AS n FROM events").n;
+    writeFileSync(path, lines.slice(0, 3).join("\n") + "\n"); // truncated: must be re-read from the start
+    chmodSync(path, 0o000);
+    const { stats } = await sweeper.sweep();
+    expect(stats.filesFailed).toBe(1);
+    expect(get<{ n: number }>("SELECT count(*) AS n FROM events").n).toBe(count);
+    chmodSync(path, 0o644);
+    await sweeper.sweep();
+    expect(get("SELECT count(*) AS n FROM events")).toEqual({ n: 1 });
   });
 });

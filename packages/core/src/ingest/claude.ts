@@ -13,7 +13,7 @@ import {
   type TranscriptState,
 } from "./adapter.ts";
 import { shellEvents } from "./shell-events.ts";
-import { classifyUserText, slashCommandSkill } from "./user-text.ts";
+import { classifyUserText, slashCommandSkill, userTypedText } from "./user-text.ts";
 
 /**
  * Claude Code transcripts: `~/.claude/projects/<cwd>/<sessionId>.jsonl` and
@@ -29,7 +29,7 @@ type Json = Record<string, unknown>;
 
 export const claudeAdapter: LineAdapter<TranscriptState> = {
   agent: "claude",
-  parserVersion: 1,
+  parserVersion: 2,
 
   initialState(path) {
     const subagent = basename(dirname(path)) === "subagents";
@@ -47,9 +47,13 @@ export const claudeAdapter: LineAdapter<TranscriptState> = {
     const r = record as Json;
     if (!state.cwd && typeof r.cwd === "string") state.cwd = r.cwd;
     const ts = typeof r.timestamp === "string" ? r.timestamp : null;
-    const uuid = typeof r.uuid === "string" ? r.uuid : null;
     if (!ts) return EMPTY_OUTPUT;
-    const replay = r.forkedFrom !== undefined && r.forkedFrom !== null;
+    // A forked transcript copies the original's records under new UUIDs; `forkedFrom.messageUuid`
+    // names the original, so the copy shares its dedupe key and the original wins.
+    const forkedFrom = (r.forkedFrom ?? null) as Json | null;
+    const replay = forkedFrom !== null;
+    const original = forkedFrom && typeof forkedFrom.messageUuid === "string" ? forkedFrom.messageUuid : null;
+    const uuid = original ?? (typeof r.uuid === "string" ? r.uuid : null);
     const message = (r.message ?? {}) as Json;
     switch (r.type) {
       case "assistant":
@@ -72,7 +76,7 @@ function assistant(message: Json, ts: string, uuid: string | null, replay: boole
   const content = Array.isArray(message.content) ? (message.content as Json[]) : [];
   for (const block of content) {
     if (block.type !== "tool_use" || typeof block.id !== "string" || typeof block.name !== "string") continue;
-    env.callTools.set(block.id, block.name);
+    env.rememberTool(block.id, block.name);
     events.push(...toolUse(block.name, block.id, (block.input ?? {}) as Json, ts, cwd, env));
   }
   events.forEach((event, i) => {
@@ -135,8 +139,9 @@ function user(r: Json, message: Json, ts: string, uuid: string | null, replay: b
   const blocks = Array.isArray(content) ? (content as Json[]) : [];
   if (blocks.some((block) => block.type === "tool_result")) return toolResults(r, blocks, ts, uuid, replay, env);
 
-  const text =
+  const raw =
     typeof content === "string" ? content : blocks.filter((b) => b.type === "text" && typeof b.text === "string").map((b) => b.text as string).join("\n");
+  const text = userTypedText(raw);
   if (!text.trim()) return EMPTY_OUTPUT;
 
   const reason = filterReason(r, text, state);
@@ -174,7 +179,7 @@ function toolResults(r: Json, blocks: Json[], ts: string, uuid: string | null, r
   for (const block of blocks) {
     if (block.type !== "tool_result" || typeof block.tool_use_id !== "string") continue;
     const callId = block.tool_use_id;
-    const tool = env.callTools.get(callId) ?? null;
+    const tool = env.toolOf(callId);
     const text = resultText(block.content).slice(0, MAX_RESULT_TEXT);
     const isError = block.is_error === true;
     const exitMatch = isError ? /^Exit code (\d+)/.exec(text) : null;

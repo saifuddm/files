@@ -33,6 +33,21 @@ function readEvidence(target: ResultTarget, result: ToolResultDraft, resultLines
   return "ok";
 }
 
+/** Result text kept for evidence and excerpts: the head of the output plus every line that is evidence. */
+const EVIDENCE_HEAD = 2000;
+const EVIDENCE_LINE = /shorter than the provided offset|File does not exist|No such file or directory/;
+
+export function evidenceText(text: string): string {
+  if (text.length <= EVIDENCE_HEAD) return text;
+  const lines = text
+    .slice(EVIDENCE_HEAD)
+    .split("\n")
+    .filter((line) => EVIDENCE_LINE.test(line))
+    .slice(0, 20)
+    .map((line) => line.slice(0, 500));
+  return [text.slice(0, EVIDENCE_HEAD), ...lines].join("\n");
+}
+
 function missingNamed(text: string, name: string): boolean {
   for (const line of text.split("\n")) {
     if (line.includes("No such file or directory") && line.includes(name)) return true;

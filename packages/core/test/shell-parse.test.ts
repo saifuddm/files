@@ -59,6 +59,28 @@ describe("parseShellCommand", () => {
     expect(parse("cat a.md 2>&1").parsed).toBe(true);
   });
 
+  it("treats stdout sent elsewhere as output the result does not show", () => {
+    expect(ranges("cat a.md > /tmp/out")).toEqual([["/repo/a.md", null, null, null, true, true, true]]);
+    expect(ranges("sed -n '2,4p' a.md >> log")).toEqual([["/repo/a.md", 2, 4, null, false, true, true]]);
+    expect(ranges("cat a.md >&2")).toEqual([["/repo/a.md", null, null, null, true, true, true]]);
+    expect(ranges("cat a.md &> /dev/null")).toEqual([["/repo/a.md", null, null, null, true, true, true]]);
+    expect(ranges("cat a.md 2>&1")).toEqual([["/repo/a.md", null, null, null, true, true, false]]);
+  });
+
+  it("needs a literal file and a real sed for reader | sed ranges", () => {
+    expect(ranges("cat $f | sed -n 2p")).toEqual([]);
+    expect(parse("cat $f | sed -n 2p").parsed).toBe(false);
+    // grep is not sed, so `3p` is a pattern: the read is a range-less touch.
+    expect(ranges("cat a | grep -n 3p")).toEqual([["/repo/a", null, null, null, false, false, false]]);
+  });
+
+  it("does not give per-file ranges when sed reads several files as one stream", () => {
+    expect(ranges("sed -n '1,5p' a b")).toEqual([
+      ["/repo/a", null, null, null, false, false, true],
+      ["/repo/b", null, null, null, false, false, true],
+    ]);
+  });
+
   it("turns variables, globs, braces, and extra stages into range-less touches", () => {
     const variable = parse('sed -n "1,20p" "$dir/SKILL.md"');
     expect(variable.parsed).toBe(false);

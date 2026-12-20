@@ -46,13 +46,13 @@ apps/
   desktop/     Electron main + preload; starts core, opens the window, menu bar
 ```
 
-Data dir: `~/Library/Application Support/Tripup/`, overridable with `TRIPUP_DATA_DIR` (tests and development use temp dirs). It holds `tripup.db` (+ WAL), `core.lock`, `core.json`, `backups/` (fix apply backups), and `provider-run/`, the fixed working directory for provider CLI calls.
+Data dir: `~/Library/Application Support/Tripup/`, overridable with `TRIPUP_DATA_DIR` (tests and development use temp dirs). It holds `tripup.db` (+ WAL), `core.lock`, `core.pid`, `core.json`, `backups/` (fix apply backups), and `provider-run/`, the fixed working directory for provider CLI calls.
 
 ## Process model
 
 One core process owns every write, the watcher, and all background work.
 
-- On start the core takes `core.lock` in the data dir: the file is created with `O_EXCL` and holds the owner's pid. A lock whose pid is no longer alive is stale and is replaced. A second core fails to start with "another Tripup core is running (pid N)".
+- On start the core takes `core.lock` in the data dir: a small SQLite file on which the owner holds a write transaction (`BEGIN IMMEDIATE`) for its whole life. The lock is a kernel file lock, so it is released when the owner exits or crashes; there is no stale lock to detect and no window where two processes both own it. The owner writes its pid to `core.pid` (for messages only). A second core fails to start with "another Tripup core is running (pid N)".
 - Once its HTTP server listens, the core writes `core.json` (`pid`, `port`, `token`, `startedAt`, `version`; mode 0600, written via temp file + rename) and removes both files on exit.
 - Inside the core, ingest, catalog, project resolution, and detection run in one `worker_thread` with its own SQLite connection: the bulk writer. The main thread serves HTTP and owns the watcher; it only writes small rows (settings, fix proposals, applies) in short `BEGIN IMMEDIATE` transactions. Both connections use WAL and `busy_timeout = 5000`, so the main thread never waits on a long ingest transaction for more than one file's chunk.
 - The CLI and `tripup mcp` read `core.json`, check that the pid is alive, and call the HTTP API. With no core running, read commands open the database read-only; `scan` and `fix generate` start an in-process core (taking the lock) for the command's duration.
@@ -85,8 +85,11 @@ Ingest identity rules (all agents):
 
 - Events are keyed by `(source file, byte offset of their line, seq)` (`seq` numbers several events from one line). A source file's events are replaced as a whole when it is re-read from the start.
 - A session groups transcripts (source files), each marked `main` or `subagent`.
-- Events carry the agent's own ID (`dedupe_key`: Claude record `uuid`, Codex `call_id` or item id). An event whose ID was already stored from another file is dropped, because forked and subagent transcripts replay history.
+- Events carry the agent's own ID (`dedupe_key`: Claude record `uuid`, Codex `call_id` or item id). An event whose ID was already stored from another file is dropped, because forked and subagent transcripts replay history. A Claude fork copies records under new UUIDs; its records carry `forkedFrom.messageUuid`, the original's UUID, which is used as the key instead.
 - The consumed offset advances only to the end of the last complete (newline-terminated) line, so a line being written is read again on the next sweep.
+- `source_files.size` and `mtime_ms` are recorded only when a read reaches the end of the file. A read that is interrupted or fails (`source_files.error`) leaves them stale, so the file is read again next sweep (appends resume from the consumed offset).
+- A re-read from the start (truncation, new inode, parser version bump, every `.zst` read) holds its output until the end of the file and swaps it in with one transaction, so a failed re-read keeps the previous events.
+- A session's `started_at` and `last_event_at` are recomputed from its stored events after each write, so dropped duplicates never stretch them.
 - Tool results join to their calls by call ID: when a result is ingested, every stored event with that call ID gets `result_lines`, `result_evidence`, `result_error`, `exit_code`.
 - A source file that disappears (Claude's 30-day cleanup, Codex moving files to `archived_sessions`) keeps its events and is marked `gone_at`.
 - `source_files.parser_version` records the adapter version that produced the events. Bumping an adapter's version re-ingests its files from the start.
@@ -104,6 +107,7 @@ Ingest identity rules (all agents):
 - User records whose content is `tool_result` blocks are results: `is_error`, the text, and `toolUseResult.file` (`startLine`, `numLines`, `totalLines`) for `Read`.
 - `system` `compact_boundary` → `compaction`.
 - User records with text become `user_message` only if the user typed them; see [User messages](#user-messages).
+- A tool result whose call this worker has not seen in memory (an earlier sweep, a restarted worker) looks up the call's tool in the stored events.
 
 ### Codex
 
@@ -111,7 +115,7 @@ Ingest identity rules (all agents):
 
 - The first `session_meta` of a file names the transcript: `payload.id`, `cwd`, `git.repository_url`. A transcript with `parent_thread_id` (`thread_source: "subagent"`) belongs to the parent's session as a `subagent` transcript; otherwise the session is keyed by `payload.id`. `thread_source: "guardian_review"` transcripts are subagent transcripts too. A subagent transcript replays the parent's history up to `subagent_history_start_ordinal`: those records are marked replay (the parent's copy wins) and keep the parent's user-message rules. Claude records with `forkedFrom` are replays in the same way.
 - Commands: `event_msg` `item_completed` items of type `CommandExecution` carry the argv (`["/bin/zsh","-lc",cmd]`), `cwd` (a `file://` URL), `exit_code`, and `aggregated_output`. They are the source of `exec` events and the shell parser's reads and searches, with the result applied immediately. Files written by Codex versions that do not log these items (8% of files here) fall back to the `exec` custom tool call: its JavaScript source is scanned for `tools.exec_command({...})` calls whose `cmd` (and `workdir`) are string literals; anything else is an unparsed `exec`. Results come from the matching `custom_tool_call_output` by `call_id`. The decision is per file, because a long-running command's `CommandExecution` item can arrive after the `exec` output: a file is read in fallback mode until its first `CommandExecution` item, and if fallback events were already stored, the file is re-read from the start in command-item mode (the first item usually comes within the first few calls, so the re-read is short). Direct `function_call` `exec_command`/`shell` calls (older format) are handled like literal fallback calls.
-- `FileChange` items → `edit` (in fallback mode, `apply_patch` custom tool calls instead). `compacted` records → `compaction` (the matching `ContextCompaction` item is not counted twice). `task_complete` → `assistant_end`. A JavaScript `exec` script that fails ("Script failed") → `tool_error`; command items record their exit code on the `exec` event instead.
+- `FileChange` items → `edit` (in fallback mode, `apply_patch` custom tool calls instead). `compacted` records → `compaction` (the matching `ContextCompaction` item is not counted twice). `task_complete` → `assistant_end`. A JavaScript `exec` script that fails ("Script failed") → `tool_error`, in every file; command items record their exit code on the `exec` event. A literal counts only when it is the whole property value (`"git -C " + dir` is not); a `workdir` that is present but not a literal leaves the cwd unknown, so relative paths stay unresolved.
 - User text comes from `item_completed` `UserMessage` items, never from `response_item` user messages, which carry injected context (AGENTS.md, environment). A `<skill>` block injected into a `response_item` user message → `skill_load` (`via: "codex_skill"`).
 - `function_call` items such as `delegate_task`, `wait`, `send_message` are orchestration and produce no events.
 
@@ -122,7 +126,7 @@ Ingest identity rules (all agents):
 - `steps.step_type = 132` payloads are protobuf. A small field walker finds the message with a `call_*` ID, a tool name, and a JSON argument string: `view_file` (`AbsolutePath`, `StartLine`, `EndLine`) and `read_file` (`Path`) → `read`; `run_command` (`CommandLine`, `Cwd`) → `exec` plus shell parser output; `grep_search`/`find_by_name` → `search`; `replace_file_content`/`write_to_file` → `edit`. The step's own timestamp message gives `ts`.
 - The workspace is the first `file:///` string in `trajectory_metadata_blob`; with none, the session is `unassigned`.
 - Results are not readable (encrypted payloads), so Antigravity events never carry evidence.
-- Each changed database is re-read whole (they are small); the event key's "offset" is the step `idx`.
+- Each changed database is re-read whole (they are small); the event key's "offset" is the step `idx`. A database's fingerprint includes its `-wal` file (size and mtime), since commits land there first.
 
 ### Shell commands
 
@@ -140,7 +144,7 @@ Exact forms (ranged reads):
 | `nl -ba f \| sed -n 'a,bp'`, `cat -n f \| sed -n 'a,bp'` | lines a..b |
 | `rg …`/`grep …` | a `search` per path operand (cwd when none) |
 
-A command naming several files yields one event per file. `rangeShared` marks a read whose output is not its own: the command produced several reads (several files or several ranges) or ran other commands that print. A segment with variables, command substitution, globs, brace expansion, heredocs, unknown flags, or extra pipeline stages is not fully parsed: its literal path operands become range-less touches (`exact: false`) and the `exec` event is marked `parsed: false`. Range-based detectors use exact reads only.
+A command naming several files yields one event per file. `rangeShared` marks a read whose output is not its own: the command produced several reads (several files or several ranges) or ran other commands that print. A command whose stdout goes elsewhere (`> f`, `>> f`, `&> f`, `>&2`) also marks its reads `rangeShared`, since the result does not show their output; `2>…` does not. `reader | sed` ranges need a literal file and an actual `sed`; `sed` with several files is not exact (it numbers them as one stream). A segment with variables, command substitution, globs, brace expansion, heredocs, unknown flags, or extra pipeline stages is not fully parsed: its literal path operands become range-less touches (`exact: false`) and the `exec` event is marked `parsed: false`. Range-based detectors use exact reads only.
 
 ### Normalized events
 
@@ -182,6 +186,8 @@ Read evidence (`evidence`), derived from the tool result, first match wins:
 | `t3_injected` | T3 Code envelopes: `[T3 Code: …]`, `Delegated task …`, `You are in a side chat beside the main thread`, `Update on pull request #…`, `Context handoff (…)` |
 | `subagent_prompt` | any user text in a subagent transcript |
 
+T3 Code appends quoted assistant text to a typed message as an `<assistant_citations>` JSON block with `[assistant-quote-N]` markers. Both adapters keep the typed text and each citation's `comment` (the user's) and drop the quoted text (the assistant's).
+
 ## Projects and scopes
 
 A project is a git repository, identified by the realpath of its main working tree. A session's project comes from its cwd (Claude: first cwd of the main transcript; Codex: `session_meta.cwd`; Antigravity: workspace URI), realpath'd where it exists:
@@ -190,7 +196,7 @@ A project is a git repository, identified by the realpath of its main working tr
 2. The path is gone: the nearest existing ancestor that resolves through step 1 (a deleted `<repo>/.claude/worktrees/x` resolves to `<repo>`), ignoring the home directory and `/`.
 3. Still unknown: the existing siblings under the same parent (`~/.t3/worktrees/<Repo>/<id>` has hundreds) that resolve through step 1; if they all agree, that project.
 4. Still unknown: Codex `git.repository_url` matched against known projects' `origin` URLs.
-5. Otherwise `unassigned`, retried every sweep. Failed resolutions are never cached; successes are cached per cwd for the worker's lifetime.
+5. Otherwise `unassigned`, retried every sweep. Only step 1 answers (an existing cwd) are cached per cwd for the worker's lifetime; inferred answers (steps 2–4) and failures are recomputed, since they depend on the session's remote and on what exists now.
 
 Scopes: `global` (documents under user-level skill and instruction dirs) and one scope per project. A trip-up belongs to the scope of the document it is about, or to the project of its sessions when no document is involved. A global trip-up shows a per-project breakdown.
 
@@ -203,9 +209,9 @@ Discovered documents:
 
 Every regular file under a skill dir is a document (skill `SKILL.md` and its references); dot-directories, `node_modules`, and binary files (images, fonts, archives) are skipped, and files over 1 MB are recorded without content. Markdown files get sections.
 
-Versions: each content hash is a `document_versions` row with line count, byte size, and `first_observed_at` (when Tripup first saw that content). Tripup knows a version only from its own observation: an event before the first observation has no known version.
+Versions: each content hash is a `document_versions` row with line count, byte size, and `first_observed_at` (when Tripup first saw that content). Every change of a document's content, and its removal (null hash), is a `document_observations(document, observed_at, hash)` row stamped with the time the file was read, so content that returns to an earlier version (A → B → A) is answered correctly. Tripup knows a version only from its own observation: an event before the first observation has no known version. Catalog and capture work read and hash files outside any transaction and then write in one short SQL-only transaction; a file that exists but cannot be read is retried next sweep rather than recorded as absent.
 
-Session documents: when a session's root exists at ingest, the worker hashes the project's documents at that root (the worktree the session ran in, not the main checkout) and stores `session_documents(session, document, hash)` (null hash = absent there). Project-document events join through this table. Global documents join by timestamp: the latest version observed at or before the event, else unknown.
+Session documents: when a session's root exists at ingest, the worker hashes the project's documents at that root (the worktree the session ran in, not the main checkout) and stores `session_documents(session, document, hash)` (null hash = absent there, including documents gone from the main checkout). A session whose cwd changes (the main transcript replaces a subagent's) drops its capture and is captured again. Project-document events join through this table. Global documents join by timestamp: the latest observation at or before the event, else unknown.
 
 ## Detectors
 
@@ -297,6 +303,7 @@ documents(id, scope ('global'|'project'), project_id → projects, path UNIQUE (
           size, mtime_ms, current_hash, first_observed_at, gone_at)
 document_versions(id, document_id → documents, hash, line_count, byte_size, first_observed_at,
                   UNIQUE(document_id, hash))
+document_observations(document_id → documents, observed_at, hash)   -- hash NULL = removed
 sections(version_id → document_versions ON DELETE CASCADE, idx, level, title, start_line, end_line,
          PRIMARY KEY(version_id, idx))
 session_documents(session_id → sessions, document_id → documents, hash, captured_at,

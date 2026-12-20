@@ -1,14 +1,87 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { extname, join } from "node:path";
-import type { DocumentScope } from "@tripup/contracts";
+import type { DocumentScope, Section } from "@tripup/contracts";
 import type { Db } from "../db/open.ts";
 import { statOrNull } from "../fs.ts";
-import { discoverProjectDocuments, MAX_DOCUMENT_BYTES, type CatalogFile } from "./discover.ts";
 import { lineCount } from "../text.ts";
+import { discoverProjectDocuments, MAX_DOCUMENT_BYTES, type CatalogFile } from "./discover.ts";
 import { markdownSections } from "./markdown.ts";
 
-/** Catalog SQL: documents, versions by content hash, sections, and per-session document hashes. */
+/**
+ * Catalog SQL: documents, versions by content hash, observed content transitions, sections, and
+ * per-session document hashes.
+ *
+ * Every write is split in two: a `plan*` step that does the filesystem work (discovery, reading,
+ * hashing) outside any transaction, and an `apply*` step that only runs SQL, which callers wrap in a
+ * short transaction. A file that exists but cannot be read is left out of the plan, so it is retried
+ * next sweep instead of being recorded as absent.
+ */
+
+/** A document's content as read from disk. */
+export interface DocumentContent {
+  hash: string;
+  lineCount: number;
+  byteSize: number;
+  /** null for files that are not Markdown. */
+  sections: Section[] | null;
+  /** When this content was read: the observation time of the transition. */
+  observedAt: string;
+}
+
+type Content = DocumentContent | "too_large";
+
+/** Reads and hashes a document; null when it is missing or unreadable. */
+export function readDocumentContent(path: string): Content | null {
+  const size = statOrNull(path)?.size;
+  if (size === undefined) return null;
+  if (size > MAX_DOCUMENT_BYTES) return "too_large";
+  let bytes: Buffer;
+  try {
+    bytes = readFileSync(path);
+  } catch {
+    return null;
+  }
+  const text = bytes.toString("utf8");
+  return {
+    hash: createHash("sha256").update(bytes).digest("hex"),
+    lineCount: lineCount(text),
+    byteSize: bytes.length,
+    sections: extname(path).toLowerCase() === ".md" ? markdownSections(text) : null,
+    observedAt: new Date().toISOString(),
+  };
+}
+
+interface ScopeRow {
+  id: number;
+  path: string;
+  size: number | null;
+  mtime_ms: number | null;
+  current_hash: string | null;
+  gone_at: string | null;
+}
+
+export interface ScopePlan {
+  scope: DocumentScope;
+  projectId: number | null;
+  /** Changed or new documents with their content. */
+  changed: Array<{ file: CatalogFile; row: ScopeRow | undefined; content: Content }>;
+  /** Documents no longer on disk, with the time that was observed. */
+  gone: Array<{ row: ScopeRow; observedAt: string }>;
+}
+
+export interface CapturePlan {
+  sessionId: number;
+  projectId: number;
+  projectRoot: string;
+  /** The session ran in the main checkout: the catalog's current hashes are its hashes. */
+  sameCheckout: boolean;
+  /** Documents found only in the session's worktree, by relative path. */
+  added: CatalogFile[];
+  /** rel_path → content at the session's root (null = absent there). */
+  hashes: Map<string, Content | null>;
+}
+
 export class CatalogStore {
   private readonly statements;
 
@@ -21,13 +94,14 @@ export class CatalogStore {
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
       ),
       updateDocStat: db.prepare("UPDATE documents SET size = ?, mtime_ms = ?, current_hash = ?, gone_at = NULL WHERE id = ?"),
-      markGone: db.prepare("UPDATE documents SET gone_at = ? WHERE id = ? AND gone_at IS NULL"),
+      markGone: db.prepare("UPDATE documents SET gone_at = ?, current_hash = NULL WHERE id = ? AND gone_at IS NULL"),
       insertVersion: db.prepare(
         `INSERT INTO document_versions (document_id, hash, line_count, byte_size, first_observed_at) VALUES (?, ?, ?, ?, ?)
          ON CONFLICT (document_id, hash) DO NOTHING RETURNING id`,
       ),
+      insertObservation: db.prepare("INSERT INTO document_observations (document_id, observed_at, hash) VALUES (?, ?, ?)"),
       insertSection: db.prepare("INSERT INTO sections (version_id, idx, level, title, start_line, end_line) VALUES (?, ?, ?, ?, ?, ?)"),
-      projectDocs: db.prepare("SELECT id, rel_path, current_hash FROM documents WHERE scope = 'project' AND project_id = ?"),
+      projectDocs: db.prepare("SELECT id, rel_path, current_hash, gone_at FROM documents WHERE scope = 'project' AND project_id = ?"),
       insertSessionDoc: db.prepare(
         "INSERT INTO session_documents (session_id, document_id, hash, captured_at) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
       ),
@@ -35,103 +109,113 @@ export class CatalogStore {
     };
   }
 
-  /**
-   * Brings one scope's documents in line with what is on disk: new documents, new versions for
-   * changed content, and `gone_at` for documents no longer found. Returns how many changed.
-   */
-  syncScope(scope: DocumentScope, projectId: number | null, files: CatalogFile[], now: string): number {
-    const existing = new Map(
-      (this.statements.docsInScope.all(scope, projectId) as Array<{
-        id: number;
-        path: string;
-        size: number | null;
-        mtime_ms: number | null;
-        current_hash: string | null;
-        gone_at: string | null;
-      }>).map((row) => [row.path, row]),
-    );
-    let changed = 0;
+  /** Which documents of a scope changed on disk, with their new content. Reads files; no writes. */
+  planScope(scope: DocumentScope, projectId: number | null, files: CatalogFile[]): ScopePlan {
+    const existing = new Map((this.statements.docsInScope.all(scope, projectId) as unknown as ScopeRow[]).map((row) => [row.path, row]));
+    const plan: ScopePlan = { scope, projectId, changed: [], gone: [] };
     for (const file of files) {
       const row = existing.get(file.path);
       existing.delete(file.path);
       if (row && row.size === file.size && row.mtime_ms === file.mtimeMs && row.gone_at === null) continue;
+      const content = readDocumentContent(file.path);
+      if (content !== null) plan.changed.push({ file, row, content });
+    }
+    const observedAt = new Date().toISOString();
+    for (const row of existing.values()) if (row.gone_at === null) plan.gone.push({ row, observedAt });
+    return plan;
+  }
+
+  /**
+   * Brings one scope's documents in line with the plan: new documents, new versions and observed
+   * transitions for changed content, `gone_at` (and a removal observation) for documents no longer
+   * found. Returns how many changed.
+   */
+  applyScope(plan: ScopePlan): number {
+    let changed = 0;
+    for (const { file, row, content } of plan.changed) {
       if (!row && this.statements.docByPath.get(file.path)) continue; // owned by another scope
+      const observedAt = content === "too_large" ? new Date().toISOString() : content.observedAt;
       const id =
         row?.id ??
         (this.statements.insertDoc.get(
-          scope,
-          projectId,
+          plan.scope,
+          plan.projectId,
           file.path,
           file.relPath,
           file.kind,
           file.skillName,
           file.skillDir,
           file.readOnly ? 1 : 0,
-          now,
+          observedAt,
         ) as { id: number }).id;
-      const hash = file.size <= MAX_DOCUMENT_BYTES ? this.recordVersion(id, file.path, now) : null;
+      const hash = content === "too_large" ? null : this.recordVersion(id, content);
       this.statements.updateDocStat.run(file.size, file.mtimeMs, hash, id);
-      if (!row || hash !== row.current_hash || row.gone_at !== null) changed++;
+      const transition = !row || hash !== row.current_hash || row.gone_at !== null;
+      if (transition && hash !== null) this.statements.insertObservation.run(id, observedAt, hash);
+      if (transition) changed++;
     }
-    for (const row of existing.values()) {
-      if (row.gone_at === null) {
-        this.statements.markGone.run(now, row.id);
-        changed++;
-      }
+    for (const { row, observedAt } of plan.gone) {
+      this.statements.markGone.run(observedAt, row.id);
+      this.statements.insertObservation.run(row.id, observedAt, null);
+      changed++;
     }
     return changed;
   }
 
-  /** Hashes the file and stores its version (line count, sections) if new. Null when unreadable. */
-  private recordVersion(documentId: number, path: string, now: string): string | null {
-    let bytes: Buffer;
-    try {
-      bytes = readFileSync(path);
-    } catch {
-      return null;
-    }
-    const hash = createHash("sha256").update(bytes).digest("hex");
-    const text = bytes.toString("utf8");
-    const version = this.statements.insertVersion.get(documentId, hash, lineCount(text), bytes.length, now) as { id: number } | undefined;
-    if (version && extname(path).toLowerCase() === ".md") {
-      for (const section of markdownSections(text)) {
+  /** Stores the version (line count, sections) if new; returns its hash. */
+  private recordVersion(documentId: number, content: DocumentContent): string {
+    const version = this.statements.insertVersion.get(documentId, content.hash, content.lineCount, content.byteSize, content.observedAt) as
+      | { id: number }
+      | undefined;
+    if (version && content.sections) {
+      for (const section of content.sections) {
         this.statements.insertSection.run(version.id, section.idx, section.level, section.title, section.startLine, section.endLine);
       }
     }
-    return hash;
+    return content.hash;
   }
 
   /**
-   * Records the project documents as they were at the session's own root (its worktree), so
-   * follow-up can tell whether the session had a fix. Documents that exist only in the worktree are
-   * added to the project.
+   * Reads the project documents as they are at the session's own root (its worktree). Null when a
+   * document exists there but cannot be read: the capture is retried next sweep.
    */
-  captureSessionDocuments(sessionId: number, projectId: number, projectRoot: string, sessionRoot: string, now: string) {
-    const docs = new Map(
-      (this.statements.projectDocs.all(projectId) as Array<{ id: number; rel_path: string; current_hash: string | null }>).map((row) => [
-        row.rel_path,
-        row,
-      ]),
-    );
-    const sameCheckout = sessionRoot === projectRoot;
-    if (!sameCheckout) {
-      for (const file of discoverProjectDocuments(sessionRoot)) {
-        if (docs.has(file.relPath)) continue;
-        const path = join(projectRoot, file.relPath);
-        if (this.statements.docByPath.get(path)) continue;
-        const id = (this.statements.insertDoc.get("project", projectId, path, file.relPath, file.kind, file.skillName, null, 0, now) as { id: number }).id;
-        docs.set(file.relPath, { id, rel_path: file.relPath, current_hash: null });
-      }
+  planCapture(sessionId: number, projectId: number, projectRoot: string, sessionRoot: string): CapturePlan | null {
+    const plan: CapturePlan = { sessionId, projectId, projectRoot, sameCheckout: sessionRoot === projectRoot, added: [], hashes: new Map() };
+    if (plan.sameCheckout) return plan;
+    const known = new Set((this.statements.projectDocs.all(projectId) as Array<{ rel_path: string }>).map((row) => row.rel_path));
+    for (const file of discoverProjectDocuments(sessionRoot)) if (!known.has(file.relPath)) plan.added.push(file);
+    for (const relPath of [...known, ...plan.added.map((file) => file.relPath)]) {
+      const path = join(sessionRoot, relPath);
+      const content = readDocumentContent(path);
+      if (content === null && statOrNull(path) !== null) return null;
+      plan.hashes.set(relPath, content);
     }
-    for (const doc of docs.values()) {
-      let hash = doc.current_hash;
-      if (!sameCheckout) {
-        const path = join(sessionRoot, doc.rel_path);
-        const size = statOrNull(path)?.size;
-        hash = size === undefined ? null : size <= MAX_DOCUMENT_BYTES ? this.recordVersion(doc.id, path, now) : null;
-      }
-      this.statements.insertSessionDoc.run(sessionId, doc.id, hash, now);
+    return plan;
+  }
+
+  /**
+   * Records the project documents as they were at the session's root, so follow-up can tell whether
+   * the session had a fix. Documents that exist only in the worktree are added to the project. In
+   * the main checkout the catalog's current hashes are the session's (null for gone documents).
+   */
+  applyCapture(plan: CapturePlan, now: string) {
+    const docs = this.statements.projectDocs.all(plan.projectId) as Array<{ id: number; rel_path: string; current_hash: string | null; gone_at: string | null }>;
+    for (const file of plan.added) {
+      const path = join(plan.projectRoot, file.relPath);
+      if (this.statements.docByPath.get(path)) continue;
+      const id = (this.statements.insertDoc.get("project", plan.projectId, path, file.relPath, file.kind, file.skillName, null, 0, now) as { id: number }).id;
+      docs.push({ id, rel_path: file.relPath, current_hash: null, gone_at: now });
     }
-    this.statements.markCaptured.run(now, sessionId);
+    for (const doc of docs) {
+      let hash: string | null;
+      if (plan.sameCheckout) hash = doc.gone_at === null ? doc.current_hash : null;
+      else {
+        const content = plan.hashes.get(doc.rel_path);
+        if (content === undefined) continue; // appeared after planning; captured with the next session
+        hash = content === null || content === "too_large" ? null : this.recordVersion(doc.id, content);
+      }
+      this.statements.insertSessionDoc.run(plan.sessionId, doc.id, hash, now);
+    }
+    this.statements.markCaptured.run(now, plan.sessionId);
   }
 }

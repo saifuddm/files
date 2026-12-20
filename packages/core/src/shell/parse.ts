@@ -56,7 +56,7 @@ export function parseShellCommand(command: string, cwd: string | null, home: str
   let currentCwd = cwd;
   let printingSegments = 0;
   for (const pipeline of splitPipelines(tokens)) {
-    const stages = pipeline.map(stripPrefixes).filter((stage) => stage.length > 0);
+    const stages = pipeline.stages.map(stripPrefixes).filter((stage) => stage.length > 0);
     if (stages.length === 0) continue;
     const first = stages[0]!;
     const name = first[0]!.literal ? first[0]!.text : null;
@@ -100,7 +100,14 @@ export function parseShellCommand(command: string, cwd: string | null, home: str
           out.parsed = false;
           continue;
         }
-        out.reads.push({ ...read.range, kind: "read", path, exact: read.exact, rangeShared: false, via: `shell:${read.via}` });
+        out.reads.push({
+          ...read.range,
+          kind: "read",
+          path,
+          exact: read.exact,
+          rangeShared: pipeline.stdoutRedirected,
+          via: `shell:${read.via}`,
+        });
       }
       if (!reads.exact) out.parsed = false;
       continue;
@@ -165,7 +172,7 @@ function tokenize(input: string, home: string): Token[] | null {
         tokens.push({ op: two });
         i += 2;
       } else if (two === "&>") {
-        tokens.push({ op: "redirect" });
+        tokens.push({ op: "redirect_out" });
         i += 2;
         if (input[i] === ">") i++;
       } else {
@@ -177,19 +184,25 @@ function tokenize(input: string, home: string): Token[] | null {
     if (c === ">" || c === "<") {
       if (input.slice(i, i + 2) === "<<") return null; // heredoc or here-string: not parsed
       // `2>`: the fd digits belong to the operator, not to a word.
+      let fd: string | null = null;
       if (inWord && /^\d+$/.test(text) && !quotedAny) {
+        fd = text;
         text = "";
         inWord = false;
       }
       pushWord();
+      // Output that leaves stdout (`> f`, `>> f`, `1> f`, `>&2`) is not what the tool result shows.
+      const stdout = c === ">" && (fd === null || fd === "1");
       i++;
       if (input[i] === ">" || input[i] === "|") i++;
       if (input[i] === "&") {
         i++;
-        while (i < input.length && /[\d-]/.test(input[i]!)) i++;
+        let target = "";
+        while (i < input.length && /[\d-]/.test(input[i]!)) target += input[i++];
+        if (stdout && target !== "1") tokens.push({ op: "stdout_moved" });
         continue;
       }
-      tokens.push({ op: "redirect" });
+      tokens.push({ op: stdout ? "redirect_out" : "redirect" });
       continue;
     }
     if (c === "'") {
@@ -281,20 +294,29 @@ function matchingClose(input: string, openIndex: number): number {
   return -1;
 }
 
+interface Pipeline {
+  stages: Word[][];
+  /** Some stage's stdout goes elsewhere (a file, stderr), so the result does not show the reads' output. */
+  stdoutRedirected: boolean;
+}
+
 /** Pipelines separated by `;`, `&&`, `||`, newlines, and parens; each pipeline is a list of stages split on `|`. */
-function splitPipelines(tokens: Token[]): Word[][][] {
-  const pipelines: Word[][][] = [];
-  let stages: Word[][] = [[]];
+function splitPipelines(tokens: Token[]): Pipeline[] {
+  const pipelines: Pipeline[] = [];
+  let current: Pipeline = { stages: [[]], stdoutRedirected: false };
   let skipNext = false;
   for (const token of tokens) {
     if (isOp(token)) {
-      if (token.op === "redirect") {
+      if (token.op === "redirect" || token.op === "redirect_out") {
         skipNext = true;
+        if (token.op === "redirect_out") current.stdoutRedirected = true;
+      } else if (token.op === "stdout_moved") {
+        current.stdoutRedirected = true;
       } else if (token.op === "|") {
-        stages.push([]);
+        current.stages.push([]);
       } else {
-        pipelines.push(stages);
-        stages = [[]];
+        pipelines.push(current);
+        current = { stages: [[]], stdoutRedirected: false };
       }
       continue;
     }
@@ -302,10 +324,10 @@ function splitPipelines(tokens: Token[]): Word[][][] {
       skipNext = false;
       continue;
     }
-    stages[stages.length - 1]!.push(token);
+    current.stages[current.stages.length - 1]!.push(token);
   }
-  pipelines.push(stages);
-  return pipelines.filter((pipeline) => pipeline.some((stage) => stage.length > 0));
+  pipelines.push(current);
+  return pipelines.filter((pipeline) => pipeline.stages.some((stage) => stage.length > 0));
 }
 
 /** Drops leading `VAR=value` assignments and `time`/`command` prefixes. */
@@ -350,10 +372,10 @@ function parseReaderPipeline(stages: Word[][]): { reads: ReaderRead[]; exact: bo
   const name = first[0]!.text;
 
   // `nl -ba f | sed -n 'a,bp'` and `cat -n f | sed -n 'a,bp'`
-  if (stages.length === 2 && (name === "nl" || name === "cat")) {
+  if (stages.length === 2 && (name === "nl" || name === "cat") && stages[1]![0]!.literal && stages[1]![0]!.text === "sed") {
     const reader = parseReader(first);
     const sed = parseSed(stages[1]!, true);
-    if (reader && reader.exact && reader.operands.length === 1 && sed && sed.exact && sed.operands.length === 0) {
+    if (reader && reader.exact && reader.operands.length === 1 && reader.operands[0]!.literal && sed && sed.exact && sed.operands.length === 0) {
       return { reads: sed.ranges.map((range) => ({ operand: reader.operands[0]!, range, exact: true, via: `${name}|sed` })), exact: true };
     }
   }
@@ -513,6 +535,8 @@ function parseSed(stage: Word[], allowNoOperands: boolean): ReaderParse | null {
   }
   if (!quiet || ranges.length === 0) exact = false;
   if (operands.length === 0 && !allowNoOperands) exact = false;
+  // sed numbers the lines of all its files as one stream: the ranges are not per file.
+  if (operands.length > 1) exact = false;
   return { operands, ranges, exact };
 }
 

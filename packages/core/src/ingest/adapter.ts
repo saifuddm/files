@@ -41,8 +41,10 @@ export interface AdapterEnv {
   home: string;
   /** realpath when the path exists, else the path unchanged. Cached. */
   realpath(path: string): string;
-  /** Tool names of calls seen so far in this worker, for naming tool errors. */
-  callTools: Map<string, string>;
+  /** Tool name of an earlier call: this worker's cache, then the stored events. null when unknown. */
+  toolOf(callId: string): string | null;
+  /** Records a call's tool name for `toolOf`. */
+  rememberTool(callId: string, tool: string): void;
 }
 
 export interface LineAdapter<S extends TranscriptState> {

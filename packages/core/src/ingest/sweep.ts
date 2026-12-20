@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync } from "node:fs";
 import { basename, dirname, join, normalize } from "node:path";
 import type { Agent, SweepStats } from "@tripup/contracts";
-import { discoverGlobalDocuments, discoverProjectDocuments, globalRoots, PROJECT_SKILL_DIRS } from "../catalog/discover.ts";
+import { discoverGlobalDocuments, discoverProjectDocuments, globalRoots, PROJECT_SKILL_DIRS, type CatalogFile } from "../catalog/discover.ts";
 import { CatalogStore } from "../catalog/store.ts";
 import { openDatabase, transaction, type Db } from "../db/open.ts";
 import { realpathOrNull } from "../fs.ts";
@@ -45,6 +45,8 @@ export class Sweeper {
   private readonly catalog: CatalogStore;
   private readonly resolver: ProjectResolver;
   private readonly realpaths = new Map<string, string>();
+  /** Tool names of recent calls; misses fall back to the stored events. */
+  private readonly callTools = new Map<string, string>();
   private readonly env: AdapterEnv;
 
   constructor(paths: CorePaths) {
@@ -57,7 +59,8 @@ export class Sweeper {
     this.resolver = new ProjectResolver(paths.home);
     this.env = {
       home: paths.home,
-      callTools: new Map(),
+      toolOf: (callId) => this.callTools.get(callId) ?? this.ingest.toolOfCall(callId),
+      rememberTool: (callId, tool) => this.callTools.set(callId, tool),
       realpath: (path) => {
         let real = this.realpaths.get(path);
         if (real === undefined) {
@@ -90,7 +93,7 @@ export class Sweeper {
       errors: [],
     };
     this.realpaths.clear();
-    if (this.env.callTools.size > CALL_TOOLS_LIMIT) this.env.callTools.clear();
+    if (this.callTools.size > CALL_TOOLS_LIMIT) this.callTools.clear();
     this.resolver.newSweep();
 
     const files = discoverSources(this.home);
@@ -121,14 +124,14 @@ export class Sweeper {
         const message = error instanceof Error ? error.message : String(error);
         stats.filesFailed++;
         stats.errors.push({ path: file.path, agent: file.agent, message });
-        this.ingest.markError(this.ingest.sourceFile(file.path, file.agent, file.role).id, message, file);
+        this.ingest.markError(this.ingest.sourceFile(file.path, file.agent, file.role).id, message);
       }
       if (onProgress && (index % 50 === 49 || index === pending.length - 1)) onProgress(index + 1, pending.length);
     }
 
     stats.sessionsResolved = this.resolveSessions();
-    stats.documentsChanged = this.syncCatalog(now);
-    this.captureSessionDocuments(now);
+    stats.documentsChanged = this.syncCatalog();
+    this.captureSessionDocuments();
     stats.elapsedMs = Date.now() - startedAt.getTime();
     return { stats, watchPaths: this.watchPaths() };
   }
@@ -144,7 +147,10 @@ export class Sweeper {
     }
   }
 
-  /** Resolves pending and unassigned sessions; failures stay unassigned and are retried next sweep. */
+  /**
+   * Resolves pending and unassigned sessions; failures stay unassigned and are retried next sweep.
+   * Resolution reads the filesystem, so it runs before the (SQL-only) write transaction.
+   */
   private resolveSessions(): number {
     const sessions = this.db
       .prepare("SELECT id, cwd, git_remote FROM sessions WHERE project_status IN ('pending', 'unassigned')")
@@ -153,6 +159,11 @@ export class Sweeper {
     const projects = this.db.prepare("SELECT id, root, remote_url FROM projects").all() as Array<{ id: number; root: string; remote_url: string | null }>;
     const byRoot = new Map(projects.map((project) => [project.root, project.id]));
     const knownRemotes = new Map(projects.filter((p) => p.remote_url).map((p) => [normalizeRemote(p.remote_url!), p.root]));
+    const resolutions = sessions.map((session) => {
+      const resolution = session.cwd ? this.resolver.resolve(session.cwd, session.git_remote, knownRemotes) : null;
+      if (resolution?.remoteUrl) knownRemotes.set(normalizeRemote(resolution.remoteUrl), resolution.project);
+      return { session, resolution };
+    });
     const insertProject = this.db.prepare(
       "INSERT INTO projects (root, name, remote_url, created_at) VALUES (?, ?, ?, ?) ON CONFLICT (root) DO UPDATE SET remote_url = coalesce(projects.remote_url, excluded.remote_url) RETURNING id",
     );
@@ -160,8 +171,7 @@ export class Sweeper {
     const unassigned = this.db.prepare("UPDATE sessions SET project_status = 'unassigned' WHERE id = ?");
     let count = 0;
     transaction(this.db, () => {
-      for (const session of sessions) {
-        const resolution = session.cwd ? this.resolver.resolve(session.cwd, session.git_remote, knownRemotes) : null;
+      for (const { session, resolution } of resolutions) {
         if (!resolution) {
           unassigned.run(session.id);
           continue;
@@ -170,7 +180,6 @@ export class Sweeper {
         if (projectId === undefined || resolution.remoteUrl) {
           projectId = (insertProject.get(resolution.project, basename(resolution.project), resolution.remoteUrl, new Date().toISOString()) as { id: number }).id;
           byRoot.set(resolution.project, projectId);
-          if (resolution.remoteUrl) knownRemotes.set(normalizeRemote(resolution.remoteUrl), resolution.project);
         }
         resolved.run(projectId, resolution.via, resolution.root, session.id);
         count++;
@@ -186,16 +195,19 @@ export class Sweeper {
     );
   }
 
-  private syncCatalog(now: string): number {
-    let changed = transaction(this.db, () => this.catalog.syncScope("global", null, discoverGlobalDocuments(this.home), now));
+  private syncCatalog(): number {
+    const sync = (scope: "global" | "project", projectId: number | null, files: CatalogFile[]) => {
+      const plan = this.catalog.planScope(scope, projectId, files);
+      return plan.changed.length + plan.gone.length === 0 ? 0 : transaction(this.db, () => this.catalog.applyScope(plan));
+    };
+    let changed = sync("global", null, discoverGlobalDocuments(this.home));
     for (const project of this.projectRoots()) {
-      if (!existsSync(project.root)) continue;
-      changed += transaction(this.db, () => this.catalog.syncScope("project", project.id, discoverProjectDocuments(project.root), now));
+      if (existsSync(project.root)) changed += sync("project", project.id, discoverProjectDocuments(project.root));
     }
     return changed;
   }
 
-  private captureSessionDocuments(now: string) {
+  private captureSessionDocuments() {
     const sessions = this.db
       .prepare(
         `SELECT s.id, s.root, s.project_id, p.root AS project_root FROM sessions s JOIN projects p ON p.id = s.project_id
@@ -204,7 +216,8 @@ export class Sweeper {
       .all(this.home) as Array<{ id: number; root: string; project_id: number; project_root: string }>;
     for (const session of sessions) {
       if (!existsSync(session.root)) continue;
-      transaction(this.db, () => this.catalog.captureSessionDocuments(session.id, session.project_id, session.project_root, session.root, now));
+      const plan = this.catalog.planCapture(session.id, session.project_id, session.project_root, session.root);
+      if (plan) transaction(this.db, () => this.catalog.applyCapture(plan, new Date().toISOString()));
     }
   }
 

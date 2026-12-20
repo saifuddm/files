@@ -124,4 +124,17 @@ export const MIGRATIONS: readonly string[] = [
     PRIMARY KEY (session_id, document_id)
   );
   `,
+  // Content transitions of every document, at the time Tripup observed them (hash NULL = removed).
+  // document_versions.first_observed_at cannot answer "which content at time T" once content returns
+  // to an earlier version (A → B → A).
+  `
+  CREATE TABLE document_observations (
+    document_id INTEGER NOT NULL REFERENCES documents(id),
+    observed_at TEXT NOT NULL,
+    hash TEXT
+  );
+  CREATE INDEX document_observations_doc ON document_observations(document_id, observed_at);
+  INSERT INTO document_observations (document_id, observed_at, hash)
+    SELECT document_id, first_observed_at, hash FROM document_versions;
+  `,
 ];

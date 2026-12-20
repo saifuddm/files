@@ -1,5 +1,7 @@
+import { appendFileSync, utimesSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { Sweeper } from "../src/ingest/sweep.ts";
 import { fixture, gitRepo, newSweeper, tempDir, write } from "./helpers.ts";
 
 const SESSION = "5e55a0b1-1111-4111-8111-111111111111";
@@ -115,5 +117,95 @@ describe("Claude Code adapter", () => {
     expect(
       all("SELECT d.rel_path, sd.hash = d.current_hash AS same FROM session_documents sd JOIN documents d ON d.id = sd.document_id"),
     ).toEqual([{ rel_path: "AGENTS.md", same: 1 }]);
+  });
+});
+
+describe("Claude Code adapter, records across files and sweeps", () => {
+  const record = (fields: Record<string, unknown>) => JSON.stringify({ isSidechain: false, cwd: "{{CWD}}", ...fields });
+  const read = (uuid: string, ts: string, extra: Record<string, unknown> = {}) =>
+    record({
+      type: "assistant",
+      uuid,
+      timestamp: ts,
+      message: { id: `msg-${uuid}`, role: "assistant", content: [{ type: "tool_use", id: `toolu-${uuid}`, name: "Read", input: { file_path: "/x/AGENTS.md" } }] },
+      ...extra,
+    });
+
+  it("drops a fork's copies of the original's records (regenerated UUIDs) and keeps session bounds to stored events", async () => {
+    const home = tempDir();
+    const dir = join(home, ".claude", "projects", "-repo");
+    const original = "aaaaaaaa-0000-4000-8000-000000000001";
+    const fork = "bbbbbbbb-0000-4000-8000-000000000002";
+    write(join(dir, `${original}.jsonl`), read("orig-1", "2026-12-01T10:00:00.000Z") + "\n");
+    write(
+      join(dir, `${fork}.jsonl`),
+      [
+        read("fork-copy-1", "2026-12-01T10:00:00.000Z", { forkedFrom: { sessionId: original, messageUuid: "orig-1" } }),
+        read("fork-own-1", "2026-12-05T10:00:00.000Z"),
+      ].join("\n") + "\n",
+    );
+    // The fork is newer, so it is ingested first and its copy is promoted away when the original arrives.
+    utimesSync(join(dir, `${original}.jsonl`), new Date("2026-12-01"), new Date("2026-12-01"));
+    const { sweeper, all } = newSweeper(home);
+    await sweeper.sweep();
+    expect(all("SELECT s.external_id, e.is_replay FROM events e JOIN sessions s ON s.id = e.session_id WHERE e.kind = 'read' ORDER BY e.ts")).toEqual([
+      { external_id: original, is_replay: 0 },
+      { external_id: fork, is_replay: 0 },
+    ]);
+    expect(all("SELECT external_id, started_at FROM sessions ORDER BY external_id")).toEqual([
+      { external_id: original, started_at: "2026-12-01T10:00:00.000Z" },
+      { external_id: fork, started_at: "2026-12-05T10:00:00.000Z" },
+    ]);
+  });
+
+  it("knows a call's tool from the stored events when its result arrives after the worker forgot it", async () => {
+    const home = tempDir();
+    const path = join(home, ".claude", "projects", "-repo", `${SESSION}.jsonl`);
+    const bash = record({
+      type: "assistant",
+      uuid: "a-bash",
+      timestamp: "2026-12-01T10:00:00.000Z",
+      message: { id: "m1", role: "assistant", content: [{ type: "tool_use", id: "toolu_bash", name: "Bash", input: { command: "cat /x/empty.md" } }] },
+    });
+    write(path, bash + "\n");
+    const { sweeper, dataDir, all } = newSweeper(home);
+    await sweeper.sweep();
+    appendFileSync(
+      path,
+      record({
+        type: "user",
+        uuid: "u-res",
+        timestamp: "2026-12-01T10:00:01.000Z",
+        message: { role: "user", content: [{ tool_use_id: "toolu_bash", type: "tool_result", content: "", is_error: false }] },
+        toolUseResult: { stdout: "", stderr: "" },
+      }) + "\n",
+    );
+    const fresh = new Sweeper({ home, dataDir });
+    try {
+      await fresh.sweep();
+    } finally {
+      fresh.close();
+    }
+    expect(all("SELECT kind, result_lines, exit_code, result_evidence FROM events ORDER BY kind")).toEqual([
+      { kind: "exec", result_lines: null, exit_code: 0, result_evidence: null },
+      { kind: "read", result_lines: 0, exit_code: null, result_evidence: "empty" },
+    ]);
+  });
+
+  it("keeps only the user's words from a message with quoted assistant text", async () => {
+    const home = tempDir();
+    const citations = JSON.stringify([
+      { id: "assistant-quote-1", citation: { text: "The assistant said this.", comment: "this is wrong, use pnpm" } },
+    ]);
+    const text = `[assistant-quote-1] \nplease fix it\n\n<assistant_citations>\nThe following citations refer to earlier assistant responses.\n${citations}\n</assistant_citations>`;
+    write(
+      join(home, ".claude", "projects", "-repo", `${SESSION}.jsonl`),
+      record({ type: "user", uuid: "u-1", timestamp: "2026-12-01T10:00:00.000Z", message: { role: "user", content: [{ type: "text", text }] } }) + "\n",
+    );
+    const { sweeper, all } = newSweeper(home);
+    await sweeper.sweep();
+    expect(all("SELECT json_extract(data, '$.text') AS text FROM events WHERE kind = 'user_message'")).toEqual([
+      { text: "please fix it\n\nthis is wrong, use pnpm" },
+    ]);
   });
 });

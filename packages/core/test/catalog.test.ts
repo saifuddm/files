@@ -102,3 +102,67 @@ describe("catalog sync", () => {
     ]);
   });
 });
+
+describe("catalog observations and session captures", () => {
+  it("records every content transition at the time it was observed, A → B → A and removal", async () => {
+    const home = tempDir();
+    const skill = join(home, ".agents", "skills", "demo", "SKILL.md");
+    write(skill, "# A\n");
+    const { sweeper, all } = newSweeper(home);
+    await sweeper.sweep();
+    writeFileSync(skill, "# B\nlonger\n");
+    await sweeper.sweep();
+    writeFileSync(skill, "# A\n");
+    await sweeper.sweep();
+    rmSync(skill);
+    await sweeper.sweep();
+    const rows = all<{ hash: string | null; observed_at: string }>("SELECT hash, observed_at FROM document_observations ORDER BY rowid");
+    const versions = all<{ hash: string; line_count: number }>("SELECT hash, line_count FROM document_versions ORDER BY id");
+    const a = versions[0]!.hash;
+    const b = versions[1]!.hash;
+    expect(rows.map((row) => row.hash)).toEqual([a, b, a, null]);
+    expect([...rows].sort((x, y) => x.observed_at.localeCompare(y.observed_at)).map((row) => row.hash)).toEqual([a, b, a, null]);
+    expect(all("SELECT current_hash, gone_at IS NOT NULL AS gone FROM documents")).toEqual([{ current_hash: null, gone: 1 }]);
+  });
+
+  it("captures a document removed from the main checkout as absent", async () => {
+    const home = tempDir();
+    const repo = join(home, "repo");
+    gitRepo(repo);
+    write(join(repo, "AGENTS.md"), "# Main\n");
+    write(join(home, ".claude", "projects", "-repo", "aaaaaaaa-0000-4000-8000-000000000001.jsonl"), fixture("claude/main.jsonl", home));
+    const { sweeper, all } = newSweeper(home);
+    await sweeper.sweep();
+    rmSync(join(repo, "AGENTS.md"));
+    write(join(home, ".claude", "projects", "-repo", "aaaaaaaa-0000-4000-8000-000000000002.jsonl"), fixture("claude/main.jsonl", home));
+    await sweeper.sweep();
+    expect(all("SELECT s.external_id, sd.hash IS NOT NULL AS present FROM session_documents sd JOIN sessions s ON s.id = sd.session_id ORDER BY s.external_id")).toEqual([
+      { external_id: "aaaaaaaa-0000-4000-8000-000000000001", present: 1 },
+      { external_id: "aaaaaaaa-0000-4000-8000-000000000002", present: 0 },
+    ]);
+  });
+
+  it("redoes a session's capture when the main transcript replaces the subagent's cwd", async () => {
+    const home = tempDir();
+    const repo = join(home, "repo");
+    gitRepo(repo);
+    write(join(repo, "AGENTS.md"), "# Main\n");
+    const worktree = join(home, ".t3", "worktrees", "repo", "t3-1");
+    gitWorktree(repo, worktree, "t3-1");
+    write(join(worktree, "AGENTS.md"), "# Worktree copy\n");
+    const session = "5e55a0b1-1111-4111-8111-111111111111";
+    const dir = join(home, ".claude", "projects", "-wt");
+    // The subagent transcript (cwd: main checkout) is seen first.
+    write(join(dir, session, "subagents", "agent-a1.jsonl"), fixture("claude/subagent.jsonl", home));
+    const { sweeper, all } = newSweeper(home);
+    await sweeper.sweep();
+    expect(all("SELECT root FROM sessions")).toEqual([{ root: repo }]);
+    write(join(dir, `${session}.jsonl`), fixture("claude/main.jsonl", home).replaceAll(`${home}/repo`, worktree));
+    await sweeper.sweep();
+    expect(all("SELECT root FROM sessions")).toEqual([{ root: worktree }]);
+    expect(
+      all(`SELECT v.line_count, sd.hash = d.current_hash AS same_as_main FROM session_documents sd JOIN documents d ON d.id = sd.document_id
+           JOIN document_versions v ON v.document_id = d.id AND v.hash = sd.hash WHERE d.rel_path = 'AGENTS.md'`),
+    ).toEqual([{ line_count: 1, same_as_main: 0 }]);
+  });
+});

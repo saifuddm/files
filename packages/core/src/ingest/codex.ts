@@ -12,7 +12,7 @@ import {
   type TranscriptState,
 } from "./adapter.ts";
 import { shellEvents } from "./shell-events.ts";
-import { classifyUserText } from "./user-text.ts";
+import { classifyUserText, userTypedText } from "./user-text.ts";
 
 /**
  * Codex rollouts: `~/.codex/sessions/**` and `~/.codex/archived_sessions/*`, `.jsonl` or `.jsonl.zst`
@@ -41,7 +41,7 @@ type Json = Record<string, unknown>;
 
 export const codexAdapter: LineAdapter<CodexState> = {
   agent: "codex",
-  parserVersion: 1,
+  parserVersion: 2,
 
   initialState(path) {
     return {
@@ -163,7 +163,7 @@ function item(it: Json, ts: string, replay: boolean, state: CodexState, env: Ada
     }
     case "UserMessage": {
       const parts = Array.isArray(it.content) ? (it.content as Json[]) : [];
-      const text = parts.filter((p) => p.type === "text" && typeof p.text === "string").map((p) => p.text as string).join("\n");
+      const text = userTypedText(parts.filter((p) => p.type === "text" && typeof p.text === "string").map((p) => p.text as string).join("\n"));
       if (!text.trim()) return EMPTY_OUTPUT;
       // Replayed parent history keeps the parent's rules; the subagent's own prompts are not the user's.
       if (state.role === "subagent" && !replay) return { events: [], results: [], filtered: "subagent_prompt" };
@@ -197,19 +197,19 @@ function responseItem(payload: Json, ts: string, state: CodexState, env: Adapter
     case "function_call": {
       if (state.commandItems || !callId || !SHELL_FUNCTIONS.has(String(payload.name))) return EMPTY_OUTPUT;
       const args = safeJson(payload.arguments);
-      const cmd = args ? commandText(args.cmd ?? args.command) : null;
-      const workdir = args && typeof args.workdir === "string" ? args.workdir : null;
-      return fallback(state, callId, fallbackExecs([{ cmd, workdir }], String(payload.arguments ?? ""), callId, ts, state, env));
+      const call: ExecCall = { cmd: args ? commandText(args.cmd ?? args.command) : null, workdir: args ? workdirOf(args.workdir) : undefined };
+      return fallback(state, callId, fallbackExecs([call], String(payload.arguments ?? ""), callId, ts, state, env));
     }
     case "custom_tool_call_output":
     case "function_call_output": {
-      if (state.commandItems || !callId || !state.fallbackEmitted) return EMPTY_OUTPUT;
-      const events: EventDraft[] = [];
+      if (!callId) return EMPTY_OUTPUT;
       const text = outputText(payload.output).slice(0, MAX_RESULT_TEXT);
       const failed = /^Script (failed|error)/.test(text);
+      // A failed script is a tool error in every file; command items carry their own results.
+      const events: EventDraft[] = failed ? [{ kind: "tool_error", ts, tool: "exec", callId, message: text.slice(0, 500), dedupeKey: `err:${callId}` }] : [];
+      if (state.commandItems || !state.fallbackEmitted) return { events, results: [] };
       const exitMatch = /(?:Exit code:|"exit_code":|exited with code)\s*(-?\d+)/.exec(text);
       const exitCode = exitMatch ? Number(exitMatch[1]) : null;
-      if (failed) events.push({ kind: "tool_error", ts, tool: "exec", callId, message: text.slice(0, 500), dedupeKey: `err:${callId}` });
       return { events, results: [{ callId, isError: failed || (exitCode ?? 0) !== 0, text, exitCode, readMeta: null, outputLines: null }] };
     }
     default:
@@ -222,9 +222,20 @@ function fallback(state: CodexState, callId: string, events: EventDraft[]): Reco
   return { events: keyed(events, callId), results: [] };
 }
 
+/**
+ * An `exec_command` call: `cmd` is null unless it is a literal string; `workdir` is undefined when
+ * absent (the session cwd applies) and null when present but not a literal (the cwd is unknown).
+ */
+interface ExecCall {
+  cmd: string | null;
+  workdir: string | null | undefined;
+}
+
+const workdirOf = (value: unknown): string | null | undefined => (value === undefined ? undefined : typeof value === "string" ? value : null);
+
 /** Events from `exec_command` calls found in an `exec` script or a direct shell function call. */
 function fallbackExecs(
-  calls: Array<{ cmd: string | null; workdir: string | null }>,
+  calls: ExecCall[],
   source: string,
   callId: string,
   ts: string,
@@ -234,7 +245,8 @@ function fallbackExecs(
   const events: EventDraft[] = [];
   const common = { ts, tool: "exec_command", callId, dedupeKey: null };
   for (const call of calls) {
-    const cwd = call.workdir ? (isAbsolute(call.workdir) ? call.workdir : state.cwd && join(state.cwd, call.workdir)) : state.cwd;
+    const cwd =
+      call.workdir === undefined ? state.cwd : call.workdir === null ? null : isAbsolute(call.workdir) ? call.workdir : state.cwd && join(state.cwd, call.workdir);
     if (call.cmd === null) {
       events.push({ kind: "exec", ...common, command: source.slice(0, 4000), cwd, parsed: false });
     } else {
@@ -296,12 +308,12 @@ function safeJson(value: unknown): Json | null {
 // `exec` JavaScript: literal `tools.exec_command({ cmd, workdir })` calls
 
 /**
- * Finds `exec_command({...})` calls in Codex `exec` JavaScript. `cmd` and `workdir` are returned only
- * when they are string literals (JSON-style objects, or `"…"`, `'…'`, and `` `…` `` without `${}`);
- * otherwise `cmd` is null and the call becomes an unparsed exec.
+ * Finds `exec_command({...})` calls in Codex `exec` JavaScript. A value counts only when the whole
+ * property value is one string literal (JSON-style objects, or `"…"`, `'…'`, and `` `…` `` without
+ * `${}`); `"a" + b` is not. A non-literal `cmd` makes the call an unparsed exec.
  */
-export function execCommandLiterals(js: string): Array<{ cmd: string | null; workdir: string | null }> {
-  const calls: Array<{ cmd: string | null; workdir: string | null }> = [];
+export function execCommandLiterals(js: string): ExecCall[] {
+  const calls: ExecCall[] = [];
   for (const match of js.matchAll(/exec_command\s*\(\s*/g)) {
     const start = match.index + match[0].length;
     if (js[start] !== "{") {
@@ -312,10 +324,10 @@ export function execCommandLiterals(js: string): Array<{ cmd: string | null; wor
     const object = end < 0 ? null : js.slice(start, end + 1);
     const json = object ? safeJson(object) : null;
     if (json) {
-      calls.push({ cmd: typeof json.cmd === "string" ? json.cmd : null, workdir: typeof json.workdir === "string" ? json.workdir : null });
+      calls.push({ cmd: typeof json.cmd === "string" ? json.cmd : null, workdir: workdirOf(json.workdir) });
       continue;
     }
-    calls.push({ cmd: object ? propertyLiteral(object, "cmd") : null, workdir: object ? propertyLiteral(object, "workdir") : null });
+    calls.push({ cmd: object ? (propertyLiteral(object, "cmd") ?? null) : null, workdir: object ? propertyLiteral(object, "workdir") : null });
   }
   return calls;
 }
@@ -342,14 +354,17 @@ function stringEnd(js: string, start: number): number {
   return -1;
 }
 
-function propertyLiteral(object: string, key: string): string | null {
+/** The property's literal string value; undefined when the property is absent, null when it is not one literal. */
+function propertyLiteral(object: string, key: string): string | null | undefined {
   const match = new RegExp(`(?:^|[{,\\s])["']?${key}["']?\\s*:\\s*`).exec(object);
-  if (!match) return null;
+  if (!match) return undefined;
   const start = match.index + match[0].length;
   const quote = object[start];
   if (quote !== '"' && quote !== "'" && quote !== "`") return null;
   const end = stringEnd(object, start);
   if (end < 0) return null;
+  // The literal must be the whole value: `"git -C " + dir` is not a literal command.
+  if (!/^\s*[,}]/.test(object.slice(end + 1))) return null;
   const body = object.slice(start + 1, end);
   if (quote === "`" && body.includes("${")) return null;
   // Decode escapes the same way for every quote style (template literals may hold raw newlines).
