@@ -34,6 +34,8 @@ export interface Command {
   options?: ParseArgsOptionsConfig;
   /** Positional count: [min, max]. */
   arity: [number, number];
+  /** Runs for its group's first word alone (`tripup settings` is `tripup settings get`). */
+  groupDefault?: boolean;
   /** Returns null when the command printed its own output (serve, mcp). */
   run(ctx: Context, args: Args): Promise<Outcome | null>;
 }
@@ -256,6 +258,7 @@ export const COMMANDS: Command[] = [
   },
   {
     path: ["settings", "get"],
+    groupDefault: true,
     args: "[<key>]",
     summary: "Show the settings, or one setting (see settings set)",
     arity: [0, 1],
@@ -264,9 +267,9 @@ export const COMMANDS: Command[] = [
         const settings = await client.settings();
         const flat = flattenSettings(settings);
         const key = args.positionals[0];
-        if (key === undefined) return { data: settings, human: Object.entries(flat).map(([k, v]) => `${k} = ${v ?? "default"}`).join("\n"), notes: [viaNote(via)] };
+        if (key === undefined) return { data: settings, human: Object.keys(flat).map((k) => `${k} = ${settingText(flat, k)}`).join("\n"), notes: [viaNote(via)] };
         if (!(key in flat)) throw usageError(`unknown setting ${key}: use one of ${Object.keys(flat).join(", ")}`);
-        return { data: { key, value: flat[key] ?? null }, human: String(flat[key] ?? "default"), notes: [viaNote(via)] };
+        return { data: { key, value: flat[key] ?? null }, human: settingText(flat, key), notes: [viaNote(via)] };
       }),
   },
   {
@@ -414,6 +417,15 @@ async function serve(ctx: Context, args: Args): Promise<null> {
 }
 
 type Flat = Record<string, string | number | boolean | null>;
+
+/** A setting for people: a role with no provider says what that means. */
+function settingText(flat: Flat, key: string): string {
+  const value = flat[key];
+  if (value !== null && value !== undefined) return String(value);
+  if (key === "detect.provider") return "none (repeated corrections off: no local model)";
+  if (key === "fix.provider") return "none (no signed-in claude or codex CLI)";
+  return "default";
+}
 
 function flattenSettings(settings: Settings): Flat {
   const flat: Flat = {

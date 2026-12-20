@@ -129,6 +129,18 @@ describe("commands without a running core", () => {
     // Global documents print as ~/… (relative to the home Tripup reads), like the app's list.
     expect((await cli("usage", "--scope", "global")).stdout).toMatch(/ ~\/\.agents\/skills\/demo\/SKILL\.md$/m);
     expect((await json("settings", "get", "effort")).body).toMatchObject({ ok: true, data: { key: "effort" } });
+
+    // `settings` alone shows them; a role with no provider says what that means.
+    const settings = await cli("settings");
+    expect(settings.code).toBe(0);
+    expect(settings.stdout).toContain("detect.provider = none (repeated corrections off: no local model)");
+    // The last scan survives the core that ran it; its event count is the stored count status shows.
+    const status = await json("status");
+    const data = status.body.data as { sweep: { last: { eventsStored: number } | null }; counts: { events: number } };
+    expect(data.sweep.last?.eventsStored).toBe(data.counts.events);
+    expect((await cli("status")).stdout).toMatch(new RegExp(`Scan: last .*, ${data.counts.events} events stored`));
+    const shown = await cli("tripup", "show", key);
+    expect(shown.stdout).toMatch(/^1 session, 1 finding · /m);
   });
 });
 
@@ -305,6 +317,12 @@ describe("fixes from the CLI", () => {
       const notMember = await t.cli("ack", "fix", "global", "--tripup", "rollup", "--member", "/not/a/member");
       expect(notMember.code).toBe(2);
       expect(notMember.stderr).toMatch(/is not a member of trip-up rollup/);
+
+      // show prints the per-member command, and no empty "Where it happens".
+      const shown = await t.cli("tripup", "show", "rollup");
+      expect(shown.stdout).toContain(`Fix: tripup fix generate rollup --member ${doc.skill_dir} --wait (one member at a time; members below)`);
+      expect(shown.stdout).not.toContain("Where it happens");
+      expect(shown.stdout).toMatch(/^0 sessions, 1 finding · /m);
 
       t.ctx.io.interactive = false;
       expect((await t.json("fix", "generate", "rollup", "--wait")).body.error).toMatchObject({ code: "bad_request", message: expect.stringMatching(/fix one member at a time/) });

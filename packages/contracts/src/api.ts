@@ -46,6 +46,8 @@ export const SweepStats = z.object({
   filesGone: z.number().int(),
   bytesRead: z.number().int(),
   eventsInserted: z.number().int(),
+  /** Events stored after the sweep (status's `counts.events`): inserts minus duplicates and replaced lines. */
+  eventsStored: z.number().int(),
   parseErrors: z.number().int(),
   sessionsResolved: z.number().int(),
   documentsChanged: z.number().int(),

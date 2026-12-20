@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { parseScopeKey, type CoreEvent, type CoreInfo, type CoreStatus, type ProviderId, type Scope, type SweepStats } from "@tripup/contracts";
+import { parseScopeKey, SweepStats, type CoreEvent, type CoreInfo, type CoreStatus, type ProviderId, type Scope } from "@tripup/contracts";
 import { openDatabase, type Db } from "./db/open.ts";
 import { CoreError } from "./errors.ts";
 import { FixService } from "./fixes/service.ts";
@@ -67,7 +67,8 @@ export async function startCore(paths: CorePaths, options: CoreOptions = {}): Pr
     mkdirSync(runDir, { recursive: true });
     const settings = new SettingsStore(db, options.providers ?? createProviders({ home: paths.home, runDir, ollamaUrl: OLLAMA_URL }));
     const token = randomBytes(32).toString("hex");
-    const sweep = { running: false, progress: null as { done: number; total: number } | null, last: null as SweepStats | null, lastError: null as string | null };
+    const sweep = { running: false, progress: null as { done: number; total: number } | null, last: lastSweep(db), lastError: null as string | null };
+    const saveSweep = db.prepare("INSERT INTO last_sweep (id, stats) VALUES (1, ?) ON CONFLICT (id) DO UPDATE SET stats = excluded.stats");
     let broadcast: (event: CoreEvent) => void = () => {};
     const emit = (event: CoreEvent) => {
       broadcast(event);
@@ -87,6 +88,7 @@ export async function startCore(paths: CorePaths, options: CoreOptions = {}): Pr
       },
       onSweep: (stats) => {
         Object.assign(sweep, { running: false, progress: null, last: stats, lastError: null });
+        saveSweep.run(JSON.stringify(stats));
         emit({ type: "sweep_done", stats });
       },
       onError: (message) => {
@@ -163,6 +165,14 @@ export async function startCore(paths: CorePaths, options: CoreOptions = {}): Pr
     await cleanup();
     throw error;
   }
+}
+
+/** The last sweep's stats, kept across restarts; null when none was recorded (or by an older version). */
+function lastSweep(db: Db): SweepStats | null {
+  const row = db.prepare("SELECT stats FROM last_sweep WHERE id = 1").get() as { stats: string } | undefined;
+  if (!row) return null;
+  const parsed = SweepStats.safeParse(JSON.parse(row.stats));
+  return parsed.success ? parsed.data : null;
 }
 
 function counts(db: Db): CoreStatus["counts"] {

@@ -29,7 +29,7 @@ export async function run(argv: string[], ctx: Context): Promise<number> {
     ctx.io.stdout(command ? commandHelp(command.command) : topHelp());
     return words.length === 0 && !argv.some((t) => t === "--help" || t === "-h") ? EXIT.usage : EXIT.ok;
   }
-  const found = findCommand(words);
+  const found = findCommand(words) ?? groupDefault(words);
   if (!found) {
     const group = COMMANDS.filter((c) => c.path[0] === words[0] && c.path.length > 1);
     if (group.length > 0 && (argv.includes("--help") || argv.includes("-h"))) {
@@ -81,6 +81,13 @@ function findCommand(words: string[]): { command: Command; rest: string[] } | nu
   const command = matches[0];
   if (!command) return null;
   return { command, rest: words.slice(command.path.length) };
+}
+
+/** `tripup settings` alone: the group's default command, with no arguments. */
+function groupDefault(words: string[]): { command: Command; rest: string[] } | null {
+  if (words.length !== 1) return null;
+  const command = COMMANDS.find((c) => c.groupDefault && c.path[0] === words[0]);
+  return command ? { command, rest: [] } : null;
 }
 
 const usageLine = (command: Command) => `tripup ${command.path.join(" ")}${command.args ? ` ${command.args}` : ""} [--json]`;

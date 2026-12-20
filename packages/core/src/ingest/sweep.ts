@@ -100,6 +100,7 @@ export class Sweeper {
       filesGone: 0,
       bytesRead: 0,
       eventsInserted: 0,
+      eventsStored: 0,
       parseErrors: 0,
       sessionsResolved: 0,
       documentsChanged: 0,
@@ -152,6 +153,7 @@ export class Sweeper {
     this.captureSessionDocuments();
     signal?.throwIfAborted();
     Object.assign(stats, await this.detection.run(signal));
+    stats.eventsStored = (this.db.prepare("SELECT count(*) AS n FROM events").get() as { n: number }).n;
     stats.elapsedMs = Date.now() - startedAt.getTime();
     return { stats, watchPaths: this.watchPaths() };
   }

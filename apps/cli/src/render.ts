@@ -11,7 +11,7 @@ export function statusText(status: CoreStatus): string {
   const lines = [`Tripup core ${status.version} · pid ${status.pid} · up since ${ago(status.startedAt)} · data ${tildify(status.dataDir)}`];
   if (sweep.running) lines.push(`Scan: running${sweep.progress ? ` (${sweep.progress.done}/${sweep.progress.total} files)` : ""}`);
   else if (sweep.last) lines.push(`Scan: last ${ago(sweep.last.startedAt)}, ${sweepSummary(sweep.last)}`);
-  else lines.push("Scan: none since this core started");
+  else lines.push("Scan: none yet (run tripup scan)");
   if (sweep.lastError) lines.push(`Last scan failed: ${truncate(sweep.lastError, 200)}`);
   lines.push(
     `Sessions ${counts.sessions} (${counts.sessionsPending} without a project yet) · events ${counts.events} · documents ${counts.documents} · findings ${counts.findings} · trip-ups ${counts.tripups}`,
@@ -22,7 +22,7 @@ export function statusText(status: CoreStatus): string {
 export function sweepSummary(stats: SweepStats): string {
   const parts = [
     `${stats.filesIngested} of ${stats.filesSeen} files read`,
-    `${stats.eventsInserted} events`,
+    `${stats.eventsStored} events stored`,
     `${stats.sessionsDetected} sessions detected`,
   ];
   if (stats.filesFailed) parts.push(`${stats.filesFailed} files failed`);
@@ -63,17 +63,31 @@ export function tripupsText(tripups: Tripup[], labels: Labels): string {
   );
 }
 
+const plural = (n: number, one: string) => `${n} ${n === 1 ? one : `${one}s`}`;
+
+/** Single-quotes a shell word when it needs it. */
+const shellWord = (word: string) => (/^[\w@%+=:,./~-]+$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`);
+
+/** How to fix a trip-up from the CLI: a roll-up of skills is fixed one member at a time. */
+function fixHint(t: TripupDetail): string {
+  if (!t.applicable) return "Fix: none (read-only documents or a plugin roll-up)";
+  const command = `tripup fix generate ${shortKey(t.key)}`;
+  if (t.fixPerMember && t.members[0] !== undefined) return `Fix: ${command} --member ${shellWord(t.members[0])} --wait (one member at a time; members below)`;
+  return `Fix: ${command} --wait`;
+}
+
 export function tripupText(t: TripupDetail, labels: Labels): string {
   const lines = [
     t.title,
     `key ${t.key} · ${t.detector} · scope ${label(labels, scopeKey(t.scope))} (${scopeKey(t.scope)})`,
-    `${t.sessions} sessions, ${t.findings} findings · first ${ago(t.firstSeen)}, last ${ago(t.lastSeen)} · agents ${t.agents.join(", ") || "-"}`,
+    `${plural(t.sessions, "session")}, ${plural(t.findings, "finding")} · first ${ago(t.firstSeen)}, last ${ago(t.lastSeen)} · agents ${t.agents.join(", ") || "-"}`,
   ];
   if (t.document) lines.push(`Document: ${tildify(t.document.path)}${t.document.readOnly ? " (read-only)" : ""}`);
-  lines.push(t.applicable ? `Fix: tripup fix generate ${shortKey(t.key)} --wait` : "Fix: none (read-only documents or a plugin roll-up)");
+  lines.push(fixHint(t));
   lines.push("", t.explanation);
-  if (t.projects.length > 1 || t.scope.kind === "global") {
-    lines.push("", "Where it happens:", table(["PROJECT", "SESSIONS", "FINDINGS"], t.projects.map((p) => [p.name ?? "(no project)", p.sessions, p.findings])));
+  const projects = t.projects.filter((p) => p.sessions > 0 || p.findings > 0);
+  if (projects.length > 1 || (t.scope.kind === "global" && projects.length > 0)) {
+    lines.push("", "Where it happens:", table(["PROJECT", "SESSIONS", "FINDINGS"], projects.map((p) => [p.name ?? "(no project)", p.sessions, p.findings])));
   }
   if (t.members.length > 0) lines.push("", "Members:", ...t.members.slice(0, 20).map((m) => `  ${tildify(m)}`), ...(t.members.length > 20 ? [`  … ${t.members.length - 20} more`] : []));
   if (t.ruleLoadedIn.length > 0) {

@@ -277,4 +277,11 @@ export const MIGRATIONS: readonly string[] = [
 
   ALTER TABLE prompt_acks ADD COLUMN shape TEXT;
   `,
+  // The last sweep's stats survive restarts, so status after a CLI scan reports it.
+  `
+  CREATE TABLE last_sweep (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    stats TEXT NOT NULL
+  );
+  `,
 ];
