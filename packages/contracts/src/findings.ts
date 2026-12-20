@@ -2,8 +2,6 @@ import { z } from "zod";
 import { Agent } from "./sources.ts";
 import { Scope } from "./scopes.ts";
 
-// Detectors, findings, and trip-ups are built in phase 2; these are the shapes docs/ARCHITECTURE.md fixes.
-
 export const DetectorName = z.enum([
   "read_past_end",
   "missing_file",
@@ -19,26 +17,105 @@ export const Finding = z.object({
   sessionId: z.number().int().nullable(),
   detector: DetectorName,
   detectorVersion: z.number().int(),
-  /** What the finding is about: a document path, a skill name, or a correction rule. */
+  /** What the finding is about: a document path, a missing path, a skill or plugin, or a correction rule. */
   subject: z.string(),
   documentId: z.number().int().nullable(),
   eventIds: z.array(z.number().int()),
 });
 export type Finding = z.infer<typeof Finding>;
 
+/** The catalog document a trip-up is about (the fix target for document detectors). */
+export const TripupDocument = z.object({
+  id: z.number().int(),
+  path: z.string(),
+  relPath: z.string(),
+  skillName: z.string().nullable(),
+  readOnly: z.boolean(),
+});
+export type TripupDocument = z.infer<typeof TripupDocument>;
+
+export const ProjectCount = z.object({
+  projectId: z.number().int().nullable(),
+  /** null for sessions with no project (unassigned). */
+  name: z.string().nullable(),
+  sessions: z.number().int(),
+  findings: z.number().int(),
+});
+export type ProjectCount = z.infer<typeof ProjectCount>;
+
 /** Trip-ups group findings by (detector, scope, subject); every aggregate is computed by query. */
 export const Tripup = z.object({
+  /** Stable id: a hash of detector, scope, and subject. */
   key: z.string(),
   detector: DetectorName,
   scope: Scope,
   subject: z.string(),
-  documentId: z.number().int().nullable(),
+  /** One line for lists. */
+  title: z.string(),
+  document: TripupDocument.nullable(),
   sessions: z.number().int(),
   findings: z.number().int(),
   firstSeen: z.string(),
   lastSeen: z.string(),
   agents: z.array(Agent),
-  /** Plugin and synced documents: shown, never fixed. */
+  /** A fix can be generated and applied (false for read-only documents and plugin roll-ups). */
   applicable: z.boolean(),
+  /** Global trip-ups: where it happens, by project. Project trip-ups: one entry. */
+  projects: z.array(ProjectCount),
 });
 export type Tripup = z.infer<typeof Tripup>;
+
+/** One piece of evidence: an event and what the log shows about it. */
+export const EvidenceItem = z.object({
+  eventId: z.number().int(),
+  sessionId: z.number().int(),
+  agent: Agent,
+  projectId: z.number().int().nullable(),
+  ts: z.string(),
+  kind: z.string(),
+  path: z.string().nullable(),
+  startLine: z.number().int().nullable(),
+  endLine: z.number().int().nullable(),
+  /** How the agent did it: the shell command, the tool call, or the user's message. */
+  action: z.string(),
+  /** What the tool result (or message) showed, trimmed. */
+  excerpt: z.string().nullable(),
+});
+export type EvidenceItem = z.infer<typeof EvidenceItem>;
+
+export const TripupDetail = Tripup.extend({
+  /** What the detector saw, in plain words. */
+  explanation: z.string(),
+  /** Up to 10 events, newest first. */
+  evidence: z.array(EvidenceItem),
+  /** repeated_correction: catalog documents the sessions loaded that already state the rule. */
+  ruleLoadedIn: z.array(z.object({ documentId: z.number().int(), path: z.string(), line: z.number().int(), text: z.string() })),
+  /** unused_skill plugin roll-ups: the plugin's skills that had no touch. */
+  members: z.array(z.string()),
+});
+export type TripupDetail = z.infer<typeof TripupDetail>;
+
+/** Skills and docs: how often each document (and each section of it) is read, by agent. */
+export const SectionUsage = z.object({
+  idx: z.number().int(),
+  level: z.number().int(),
+  title: z.string(),
+  startLine: z.number().int(),
+  endLine: z.number().int(),
+  reads: z.number().int(),
+});
+export type SectionUsage = z.infer<typeof SectionUsage>;
+
+export const DocumentUsage = z.object({
+  document: TripupDocument.extend({ scope: Scope, kind: z.enum(["instructions", "skill_file"]) }),
+  /** Touches: reads, searches, commands naming the file, and skill loads of a SKILL.md. */
+  touches: z.number().int(),
+  reads: z.number().int(),
+  sessions: z.number().int(),
+  lastTouched: z.string().nullable(),
+  /** Touch counts by agent; the share per agent is the agent skew column. */
+  byAgent: z.partialRecord(Agent, z.number().int()),
+  /** Ranged and whole reads by section of the current version (Markdown only). */
+  sections: z.array(SectionUsage),
+});
+export type DocumentUsage = z.infer<typeof DocumentUsage>;

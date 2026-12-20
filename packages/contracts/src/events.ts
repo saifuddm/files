@@ -32,6 +32,8 @@ export const ReadEvent = z.object({
   exact: z.boolean(),
   /** The command named more than one file, so its output and range are shared. */
   rangeShared: z.boolean(),
+  /** The command sent its stdout elsewhere (`> f`, `>&2`): the agent did not see what was read. */
+  redirected: z.boolean(),
   via: z.string(),
 });
 
@@ -114,6 +116,8 @@ export const EventResult = z.object({
   evidence: ReadEvidence.nullable(),
   resultError: z.boolean().nullable(),
   exitCode: z.number().int().nullable(),
+  /** The line of the result that is evidence (or its head), kept for error and non-ok results only. */
+  resultExcerpt: z.string().nullable(),
 });
 export type EventResult = z.infer<typeof EventResult>;
 
