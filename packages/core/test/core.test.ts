@@ -2,11 +2,11 @@ import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { openCore } from "../src/index.ts";
+import { startCore } from "../src/index.ts";
 import { acquireCoreLock } from "../src/lock.ts";
 import { LOCK_PID_FILE_NAME } from "../src/paths.ts";
 import { startIngest } from "../src/ingest/service.ts";
-import { fixture, gitRepo, tempDir, write } from "./helpers.ts";
+import { fakeProviders, fixture, gitRepo, tempDir, write } from "./helpers.ts";
 
 describe("core lock", () => {
   it("refuses a second owner while the first holds it, in this process and in another", async () => {
@@ -28,16 +28,19 @@ describe("core lock", () => {
   });
 });
 
-describe("openCore", () => {
+describe("startCore", () => {
   it("ingests in the worker thread and serves reads on the main connection", async () => {
     const home = tempDir();
     gitRepo(join(home, "repo"));
     write(join(home, ".claude", "projects", "-repo", "5e55a0b1-1111-4111-8111-111111111111.jsonl"), fixture("claude/main.jsonl", home));
     const dataDir = tempDir();
     const progress: number[] = [];
-    const core = openCore({ home, dataDir }, { watch: false, intervalMs: 0, onProgress: (done) => progress.push(done) });
+    const core = await startCore(
+      { home, dataDir },
+      { watch: false, intervalMs: 0, initialSweep: false, classify: false, providers: fakeProviders(), onEvent: (event) => event.type === "sweep_progress" && progress.push(event.done) },
+    );
     try {
-      expect(() => openCore({ home, dataDir })).toThrow(/another Tripup core is running/);
+      await expect(startCore({ home, dataDir }, { classify: false, providers: fakeProviders() })).rejects.toThrow(/another Tripup core is running/);
       // Two requests while the first runs coalesce into one follow-up sweep.
       const [first, second, third] = await Promise.all([core.ingest.sweep(), core.ingest.sweep(), core.ingest.sweep()]);
       expect(first.filesIngested).toBe(1);
@@ -49,7 +52,7 @@ describe("openCore", () => {
       await core.close();
     }
     // The lock is released on close.
-    const again = openCore({ home, dataDir }, { watch: false, intervalMs: 0 });
+    const again = await startCore({ home, dataDir }, { watch: false, intervalMs: 0, initialSweep: false, classify: false, providers: fakeProviders() });
     await again.close();
   });
 
@@ -58,7 +61,10 @@ describe("openCore", () => {
     const projects = join(home, ".claude", "projects", "-repo");
     write(join(projects, "placeholder.txt"), "");
     const sweeps: number[] = [];
-    const core = openCore({ home, dataDir: tempDir() }, { intervalMs: 0, debounceMs: 50, onSweep: (stats) => sweeps.push(stats.filesIngested) });
+    const core = await startCore(
+      { home, dataDir: tempDir() },
+      { intervalMs: 0, debounceMs: 50, initialSweep: false, classify: false, providers: fakeProviders(), onEvent: (event) => event.type === "sweep_done" && sweeps.push(event.stats.filesIngested) },
+    );
     try {
       await core.ingest.sweep(); // registers the watchers
       // FSEvents needs a moment after a watcher starts before it reports changes.
