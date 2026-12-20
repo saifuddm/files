@@ -2,6 +2,7 @@ import { readFileSync, statSync, existsSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { commandExcerpt } from "../src/tripups/query.ts";
 import { ApiError, createApiClient, type CoreEvent, type FixProposal } from "@tripup/contracts";
 import { connectToCore, startCore } from "../src/index.ts";
 import { fakeProvider, fakeProviders, fixture, gitRepo, tempDir, write } from "./helpers.ts";
@@ -344,5 +345,20 @@ describe("fixes through the API", () => {
     } finally {
       await core.close();
     }
+  });
+});
+
+describe("commandExcerpt", () => {
+  it("shows the line of a script that names the path, else its last line, marking what it leaves out", () => {
+    const script = ["cd /repo", "ls skills", "sed -n '1,40p' /s/demo/references/limits.md", "echo done"].join("\n");
+    expect(commandExcerpt(script, "/s/demo/references/limits.md")).toBe("… sed -n '1,40p' /s/demo/references/limits.md …");
+    expect(commandExcerpt("cd /repo\ncat references/limits.md", "/s/demo/references/limits.md")).toBe("… cat references/limits.md");
+    expect(commandExcerpt(script, "/elsewhere/x.md")).toBe("… echo done");
+    expect(commandExcerpt("cat a.md", "/r/a.md")).toBe("cat a.md");
+    const long = `node -e "${"x".repeat(600)}" /s/demo/SKILL.md`;
+    const excerpt = commandExcerpt(long, "/s/demo/SKILL.md");
+    expect(excerpt).toContain("/s/demo/SKILL.md");
+    expect(excerpt.startsWith("…")).toBe(true);
+    expect(excerpt.length).toBeLessThanOrEqual(402);
   });
 });

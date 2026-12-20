@@ -166,6 +166,29 @@ function projectBreakdown(db: Db, key: string | null): Map<string, ProjectCount[
 }
 
 /** Up to 10 events, newest first, with the action that produced them and what the result showed. */
+const MAX_COMMAND_CHARS = 400;
+
+/**
+ * The part of a command to show as evidence: the line that names the event's path (by path or file
+ * name), else the last line, since a long script's first characters rarely show what failed. Lines
+ * left out are marked with "…".
+ */
+export function commandExcerpt(command: string, path: string | null): string {
+  const lines = command.split("\n").map((line) => line.trim()).filter(Boolean);
+  if (lines.length === 0) return "";
+  const names = path ? [path, basename(path)] : [];
+  let at = names.length > 0 ? lines.findIndex((line) => names.some((name) => line.includes(name))) : -1;
+  if (at < 0) at = lines.length - 1;
+  let line = lines[at]!;
+  if (line.length > MAX_COMMAND_CHARS) {
+    // Keep the path in view.
+    const hit = Math.max(0, ...names.map((name) => line.indexOf(name)));
+    const start = Math.max(0, Math.min(hit - MAX_COMMAND_CHARS / 4, line.length - MAX_COMMAND_CHARS));
+    line = `${start > 0 ? "…" : ""}${line.slice(start, start + MAX_COMMAND_CHARS)}${start + MAX_COMMAND_CHARS < line.length ? "…" : ""}`;
+  }
+  return `${at > 0 ? "… " : ""}${line}${at < lines.length - 1 ? " …" : ""}`;
+}
+
 export function evidence(db: Db, eventIds: number[]): EvidenceItem[] {
   if (eventIds.length === 0) return [];
   const rows = db
@@ -184,7 +207,7 @@ export function evidence(db: Db, eventIds: number[]): EvidenceItem[] {
       row.kind === "user_message"
         ? "User wrote"
         : typeof row.command === "string"
-          ? `$ ${row.command.slice(0, 400)}`
+          ? `$ ${commandExcerpt(row.command, row.path as string | null)}`
           : `${row.tool ?? row.kind} ${row.path ?? ""}${range}`.trim();
     const excerpt =
       row.kind === "user_message"

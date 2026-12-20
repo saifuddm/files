@@ -239,7 +239,7 @@ Installed means the earlier of the SKILL.md birth time and Tripup's first observ
 
 Per-session detection state is `session_detections(session, detector, version, last_event_at, error, raw_output)`: a session is re-detected when a version or its `last_event_at` differs. Per-session findings and touches are written in batches of 100 sessions, one transaction each.
 
-Trip-ups group findings by `(detector, scope, subject)`; the key is a hash of the three. Counts, first and last seen, agents, and the per-project breakdown of global trip-ups are computed by query; evidence is up to 10 events with excerpts (`events.result_excerpt`, the first lines of the tool result).
+Trip-ups group findings by `(detector, scope, subject)`; the key is a hash of the three. Counts, first and last seen, agents, and the per-project breakdown of global trip-ups are computed by query; evidence is up to 10 events with excerpts (`events.result_excerpt`, the first lines of the tool result); a shell command shows the line that names the event's path (else its last line), with "…" where lines are left out.
 
 ## Fixes
 
