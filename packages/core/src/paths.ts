@@ -4,6 +4,7 @@ import { join } from "node:path";
 export const DATA_DIR_ENV = "TRIPUP_DATA_DIR";
 export const DB_FILE_NAME = "tripup.db";
 export const LOCK_FILE_NAME = "core.lock";
+export const LOCK_PID_FILE_NAME = "core.pid";
 /** Fixed working directory for provider CLI calls; ingest ignores sessions that ran here. */
 export const PROVIDER_RUN_DIR_NAME = "provider-run";
 

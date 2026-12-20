@@ -12,9 +12,7 @@ export interface Line {
  * so the caller's consumed offset never moves past the last newline.
  */
 export async function* completeLines(path: string, start: number, zstd: boolean): AsyncGenerator<Line> {
-  const stream = zstd
-    ? createReadStream(path).pipe(createZstdDecompress())
-    : createReadStream(path, { start, highWaterMark: 1 << 20 });
+  const stream = zstd ? zstdStream(path) : createReadStream(path, { start, highWaterMark: 1 << 20 });
   let offset = zstd ? 0 : start;
   let pending: Buffer[] = [];
   let pendingLength = 0;
@@ -34,4 +32,12 @@ export async function* completeLines(path: string, start: number, zstd: boolean)
       pendingLength += chunk.length - from;
     }
   }
+}
+
+/** Decompressed bytes of a .zst file; errors of the file stream (ENOENT, EIO) reach the reader. */
+function zstdStream(path: string) {
+  const decompress = createZstdDecompress();
+  const source = createReadStream(path);
+  source.on("error", (error) => decompress.destroy(error));
+  return source.pipe(decompress);
 }

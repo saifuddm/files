@@ -1,31 +1,44 @@
-import { readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { LOCK_FILE_NAME } from "./paths.ts";
+import { DatabaseSync } from "node:sqlite";
+import { LOCK_FILE_NAME, LOCK_PID_FILE_NAME } from "./paths.ts";
 
 /**
- * The core lock (docs/ARCHITECTURE.md, Process model): one core process per data dir. The lock file
- * holds the owner's pid; a lock whose pid is no longer alive is stale and replaced.
+ * The core lock (docs/ARCHITECTURE.md, Process model): one core process per data dir. `core.lock` is a
+ * small SQLite file on which the owner holds a write transaction for its whole life. SQLite's file
+ * lock is held by the kernel, so it is released when the owner exits or crashes: there is no stale
+ * lock to detect, and no window in which two processes both believe they own it. `core.pid` names
+ * the owner for the error message only. Keep the returned handle referenced: a collected handle
+ * closes its connection and drops the lock.
  */
 export function acquireCoreLock(dataDir: string): { release(): void } {
   const path = join(dataDir, LOCK_FILE_NAME);
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      writeFileSync(path, String(process.pid), { flag: "wx", mode: 0o600 });
-      return {
-        release() {
-          if (readPid(path) === process.pid) unlinkSync(path);
-        },
-      };
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      const owner = readPid(path);
-      if (owner !== null && isAlive(owner)) {
-        throw new Error(`another Tripup core is running (pid ${owner})`);
-      }
-      unlinkSync(path);
+  const pidPath = join(dataDir, LOCK_PID_FILE_NAME);
+  const db = new DatabaseSync(path, { timeout: 0 });
+  try {
+    db.exec("PRAGMA journal_mode = DELETE");
+    db.exec("BEGIN IMMEDIATE");
+  } catch (error) {
+    db.close();
+    if (/locked|busy/i.test((error as Error).message)) {
+      const owner = readPid(pidPath);
+      throw new Error(`another Tripup core is running (pid ${owner ?? "unknown"})`);
     }
+    throw error;
   }
-  throw new Error(`could not take the core lock at ${path}`);
+  const temp = `${pidPath}.${process.pid}.tmp`;
+  writeFileSync(temp, String(process.pid), { mode: 0o600 });
+  renameSync(temp, pidPath);
+  let released = false;
+  return {
+    release() {
+      if (released) return;
+      released = true;
+      if (readPid(pidPath) === process.pid) rmSync(pidPath, { force: true });
+      db.exec("ROLLBACK");
+      db.close();
+    },
+  };
 }
 
 function readPid(path: string): number | null {
@@ -34,14 +47,5 @@ function readPid(path: string): number | null {
     return Number.isFinite(pid) && pid > 0 ? pid : null;
   } catch {
     return null;
-  }
-}
-
-function isAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
   }
 }

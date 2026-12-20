@@ -48,6 +48,17 @@ export function startIngest(paths: CorePaths, options: IngestOptions = {}): Inge
   let queued: Pending | null = null;
   let debounce: NodeJS.Timeout | undefined;
   let closed = false;
+  /** Set when the worker died (startup failure, crash): every pending and future sweep fails with it. */
+  let dead: Error | null = null;
+  const exited = new Promise<void>((resolve) =>
+    worker.once("exit", (code) => {
+      dead ??= new Error(`ingest worker exited (code ${code})`);
+      running?.reject(dead);
+      queued?.reject(dead);
+      running = queued = null;
+      resolve();
+    }),
+  );
 
   const pending = (): Pending => {
     let resolve!: (stats: SweepStats) => void;
@@ -92,13 +103,12 @@ export function startIngest(paths: CorePaths, options: IngestOptions = {}): Inge
   });
   worker.on("error", (error) => {
     options.onError?.(error.message);
-    running?.reject(error);
-    queued?.reject(error);
-    running = queued = null;
+    dead = error;
   });
 
   const sweep = (): Promise<SweepStats> => {
     if (closed) return Promise.reject(new Error("ingest service is closed"));
+    if (dead) return Promise.reject(dead);
     if (!running) {
       const job = pending();
       start(job);
@@ -153,8 +163,7 @@ export function startIngest(paths: CorePaths, options: IngestOptions = {}): Inge
       queued?.reject(new Error("ingest service is closed"));
       queued = null;
       await running?.promise.catch(() => {});
-      const exited = new Promise((resolve) => worker.once("exit", resolve));
-      worker.postMessage({ type: "close" } satisfies WorkerRequest);
+      if (!dead) worker.postMessage({ type: "close" } satisfies WorkerRequest);
       await exited;
     },
   };
