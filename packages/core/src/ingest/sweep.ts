@@ -1,10 +1,10 @@
 import { existsSync, mkdirSync } from "node:fs";
-import { basename, dirname, join, normalize } from "node:path";
+import { basename, dirname, join } from "node:path";
 import type { Agent, SweepStats } from "@tripup/contracts";
 import { discoverGlobalDocuments, discoverProjectDocuments, globalRoots, PROJECT_SKILL_DIRS, type CatalogFile } from "../catalog/discover.ts";
 import { CatalogStore } from "../catalog/store.ts";
 import { openDatabase, transaction, type Db } from "../db/open.ts";
-import { realpathOrNull } from "../fs.ts";
+import { realpathOfMaybeMissing, realpathOrNull } from "../fs.ts";
 import { DB_FILE_NAME, providerRunDir, sourceRoots, type CorePaths } from "../paths.ts";
 import { normalizeRemote, ProjectResolver } from "../projects/resolve.ts";
 import type { AdapterEnv } from "./adapter.ts";
@@ -75,7 +75,7 @@ export class Sweeper {
       realpath: (path) => {
         let real = this.realpaths.get(path);
         if (real === undefined) {
-          real = realpathOrNull(path) ?? normalize(path);
+          real = realpathOfMaybeMissing(path);
           this.realpaths.set(path, real);
         }
         return real;

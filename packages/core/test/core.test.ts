@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { createApiClient } from "@tripup/contracts";
@@ -147,6 +147,58 @@ describe("holdCore", () => {
       expect(response.status).toBe(200);
     } finally {
       await holder.close();
+    }
+  });
+});
+
+/** A Claude transcript: a user message, then each tool call with its result. */
+function claudeTranscript(cwd: string, sid: string, calls: Array<{ id: string; name: string; input: Record<string, unknown>; result: string; isError?: boolean }>): string {
+  const line = (fields: Record<string, unknown>) => JSON.stringify({ isSidechain: false, cwd, sessionId: sid, ...fields });
+  const lines = [line({ type: "user", uuid: "u0", parentUuid: null, timestamp: "2026-12-01T10:00:00.000Z", message: { role: "user", content: "go" } })];
+  calls.forEach((call, i) => {
+    lines.push(
+      line({
+        type: "assistant",
+        uuid: `a${i}`,
+        parentUuid: `u${i}`,
+        timestamp: `2026-12-01T10:00:0${i + 1}.000Z`,
+        message: { id: `m${i}`, type: "message", role: "assistant", content: [{ type: "tool_use", id: call.id, name: call.name, input: call.input }] },
+      }),
+      line({
+        type: "user",
+        uuid: `u${i + 1}`,
+        parentUuid: `a${i}`,
+        timestamp: `2026-12-01T10:00:0${i + 1}.500Z`,
+        message: { role: "user", content: [{ tool_use_id: call.id, type: "tool_result", content: call.result, is_error: call.isError ?? false }] },
+      }),
+    );
+  });
+  return `${lines.join("\n")}\n`;
+}
+
+describe("missing files under symlinked directories", () => {
+  it("match the skill's real directory", async () => {
+    const home = tempDir();
+    gitRepo(join(home, "repo"));
+    const demo = join(home, ".agents", "skills", "demo");
+    write(join(demo, "SKILL.md"), "# Demo\nSee references/gone.md\n");
+    mkdirSync(join(home, ".claude", "skills"), { recursive: true });
+    symlinkSync(demo, join(home, ".claude", "skills", "demo"));
+    const gone = join(home, ".claude", "skills", "demo", "references", "gone.md");
+    const sid = "5e55a0b1-3333-4333-8333-333333333333";
+    write(
+      join(home, ".claude", "projects", "-repo", `${sid}.jsonl`),
+      claudeTranscript(join(home, "repo"), sid, [{ id: "toolu_gone", name: "Read", input: { file_path: gone }, result: "<tool_use_error>File does not exist.</tool_use_error>", isError: true }]),
+    );
+    const core = await startCore({ home, dataDir: tempDir() }, { watch: false, intervalMs: 0, initialSweep: false, classify: false, providers: fakeProviders() });
+    try {
+      const client = createApiClient({ baseUrl: core.url, token: core.info.token });
+      await client.scan();
+      const tripups = (await client.tripups("global")).filter((t) => t.detector === "missing_file");
+      expect(tripups).toEqual([expect.objectContaining({ subject: realpathSync(demo) })]);
+      expect((await client.tripup(tripups[0]!.key)).members).toEqual([join(realpathSync(demo), "references", "gone.md")]);
+    } finally {
+      await core.close();
     }
   });
 });

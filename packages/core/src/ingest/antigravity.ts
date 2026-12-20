@@ -12,7 +12,7 @@ import { shellEvents } from "./shell-events.ts";
  * (docs/ARCHITECTURE.md, Antigravity). Never opened in place.
  */
 
-export const ANTIGRAVITY_PARSER_VERSION = 2;
+export const ANTIGRAVITY_PARSER_VERSION = 3;
 const TOOL_CALL_STEP = 132;
 
 export interface AntigravityConversation {

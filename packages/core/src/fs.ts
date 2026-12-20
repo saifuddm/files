@@ -1,4 +1,5 @@
 import { readdirSync, readFileSync, realpathSync, statSync, type Stats } from "node:fs";
+import { basename, dirname, join, normalize } from "node:path";
 
 /** Filesystem lookups that answer null instead of throwing: missing paths are normal input. */
 
@@ -7,6 +8,22 @@ export function realpathOrNull(path: string): string | null {
     return realpathSync(path);
   } catch {
     return null;
+  }
+}
+
+/**
+ * The realpath of a path that may not exist: the nearest existing ancestor's realpath with the rest
+ * appended, so a missing file under a symlinked directory (`/tmp/x` → `/private/tmp/x`, a skill
+ * symlinked into ~/.claude/skills) still matches the catalog's realpaths.
+ */
+export function realpathOfMaybeMissing(path: string): string {
+  const normalized = normalize(path);
+  const rest: string[] = [];
+  for (let dir = normalized; ; dir = dirname(dir)) {
+    const real = realpathOrNull(dir);
+    if (real !== null) return rest.length === 0 ? real : join(real, ...rest.reverse());
+    if (dirname(dir) === dir) return normalized;
+    rest.push(basename(dir));
   }
 }
 

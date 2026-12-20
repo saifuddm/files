@@ -29,7 +29,7 @@ type Json = Record<string, unknown>;
 
 export const claudeAdapter: LineAdapter<TranscriptState> = {
   agent: "claude",
-  parserVersion: 3,
+  parserVersion: 4,
 
   initialState(path) {
     const subagent = basename(dirname(path)) === "subagents";

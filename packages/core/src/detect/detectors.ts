@@ -70,7 +70,7 @@ export interface Touch {
 
 export interface DetectEnv {
   home: string;
-  /** realpath when the path exists, else the normalized path. */
+  /** realpath when the path exists, else its nearest existing ancestor's realpath with the rest appended. */
   realpath(path: string): string;
 }
 
