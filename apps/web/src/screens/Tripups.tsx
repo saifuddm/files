@@ -1,25 +1,56 @@
 import { useEffect, useMemo, useState } from "react";
 import type { Tripup, TripupDetail } from "@tripup/contracts";
 import type { Nav, Navigate } from "../App.tsx";
-import { AGENT_LABEL, agentsLabel, count, day, DETECTOR_LABEL, plural, scopeTag, tildify } from "../format.ts";
+import { AGENT_LABEL, agentsLabel, ALL_SCOPE, apiScope, count, day, DETECTOR_LABEL, plural, scopeTag, tildify } from "../format.ts";
+import { Icon } from "../icons.tsx";
 import { useLive, useResource } from "../live.tsx";
 import { useDetectStatus, useScopes } from "../resources.ts";
 import { scopeLabel } from "../Toolbar.tsx";
 import { Detail, DetailTitle, Failed, ListItem, ListPane, Loading, Notice, Section, Spinner } from "../ui.tsx";
 import { FixPanel } from "./FixPanel.tsx";
 
+/** Fixable trip-ups first, then by sessions, findings, and recency. */
 export const sortTripups = (tripups: readonly Tripup[]) =>
-  [...tripups].sort((a, b) => b.sessions - a.sessions || b.findings - a.findings || b.lastSeen.localeCompare(a.lastSeen));
+  [...tripups].sort((a, b) => Number(b.applicable) - Number(a.applicable) || b.sessions - a.sessions || b.findings - a.findings || b.lastSeen.localeCompare(a.lastSeen));
+
+/** Unused skills from plugins and synced sources: read-only, so nothing to fix here; grouped at the bottom. */
+const isReadOnlyRollup = (tripup: Tripup) => tripup.detector === "unused_skill" && !tripup.applicable;
 
 export function TripupsScreen({ nav, navigate }: { nav: Nav; navigate: Navigate }) {
   const scopes = useScopes();
-  const list = useResource(`tripups:${nav.scope}`, (client) => client.tripups(nav.scope));
-  const items = useMemo(() => sortTripups(list.data ?? []), [list.data]);
-  const selected = items.find((t) => t.key === nav.tripup) ?? items[0] ?? null;
+  const list = useResource(`tripups:${nav.scope}`, (client) => client.tripups(apiScope(nav.scope)));
+  const sorted = useMemo(() => sortTripups(list.data ?? []), [list.data]);
+  const items = sorted.filter((t) => !isReadOnlyRollup(t));
+  const plugins = sorted.filter(isReadOnlyRollup);
+  const selectedPlugin = plugins.some((t) => t.key === nav.tripup);
+  const [pluginsOpen, setPluginsOpen] = useState(false);
+  const showPlugins = pluginsOpen || selectedPlugin;
+  const selected = sorted.find((t) => t.key === nav.tripup) ?? items[0] ?? plugins[0] ?? null;
 
   useEffect(() => {
     if (selected && selected.key !== nav.tripup) navigate({ tripup: selected.key });
   }, [selected, nav.tripup, navigate]);
+
+  const row = (tripup: Tripup) => (
+    <ListItem
+      key={tripup.key}
+      selected={tripup.key === selected?.key}
+      onSelect={() => navigate({ tripup: tripup.key })}
+      title={tripup.title}
+      meta={
+        <>
+          <span className="tag">{DETECTOR_LABEL[tripup.detector]}</span>
+          {nav.scope === ALL_SCOPE && <span className="tag">{scopeTag(tripup.scope, scopes.data)}</span>}
+          {tripup.sessions > 0 && (
+            <span>
+              {agentsLabel(tripup.agents)} · {tripup.sessions}×
+            </span>
+          )}
+          {!tripup.applicable && <span className="tag">Read-only</span>}
+        </>
+      }
+    />
+  );
 
   return (
     <div className="grid h-full grid-cols-[300px_minmax(0,1fr)]">
@@ -29,28 +60,25 @@ export function TripupsScreen({ nav, navigate }: { nav: Nav; navigate: Navigate 
           <Failed error={list.error} retry={list.reload} />
         ) : !list.data ? (
           <Loading what="trip-ups" />
-        ) : items.length === 0 ? (
+        ) : sorted.length === 0 ? (
           <EmptyTripups scope={scopeLabel(nav.scope, scopes.data)} />
         ) : (
-          items.map((tripup) => (
-            <ListItem
-              key={tripup.key}
-              selected={tripup.key === selected?.key}
-              onSelect={() => navigate({ tripup: tripup.key })}
-              title={tripup.title}
-              meta={
-                <>
-                  <span className="tag">{DETECTOR_LABEL[tripup.detector]}</span>
-                  {tripup.sessions > 0 && (
-                    <span>
-                      {agentsLabel(tripup.agents)} · {tripup.sessions}×
-                    </span>
-                  )}
-                  {!tripup.applicable && <span className="tag">Read-only</span>}
-                </>
-              }
-            />
-          ))
+          <>
+            {items.map(row)}
+            {plugins.length > 0 && (
+              <>
+                <button
+                  className="focus-ring hair-t flex w-full items-center gap-1.5 px-3 py-2 text-left text-xs text-muted-fg hover:text-fg"
+                  aria-expanded={showPlugins}
+                  onClick={() => setPluginsOpen((open) => !open)}
+                >
+                  <Icon name="chevron" size={12} className={showPlugins ? "" : "-rotate-90"} />
+                  Plugin skills you never use (read-only) · {plugins.length}
+                </button>
+                {showPlugins && plugins.map(row)}
+              </>
+            )}
+          </>
         )}
       </ListPane>
       {selected ? <TripupDetailPane key={selected.key} tripupKey={selected.key} nav={nav} navigate={navigate} /> : <div />}
@@ -62,7 +90,7 @@ export function TripupsScreen({ nav, navigate }: { nav: Nav; navigate: Navigate 
 function DetectWaiting({ scope, navigate }: { scope: string; navigate: Navigate }) {
   const status = useDetectStatus();
   const waiting = status.data?.waiting ?? [];
-  const here = scope.startsWith("project:") ? (waiting.includes(scope) ? 1 : 0) : waiting.length;
+  const here = scope.startsWith("project:") ? (waiting.includes(scope) ? 1 : 0) : scope === ALL_SCOPE ? waiting.length : 0;
   if (here === 0) return null;
   return (
     <Notice action={<button className="btn justify-self-start" onClick={() => navigate({ screen: "settings" })}>Review in Settings</button>}>

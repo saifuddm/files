@@ -1,10 +1,11 @@
 import type { Nav, Navigate, Screen } from "./App.tsx";
+import { apiScope } from "./format.ts";
 import { Icon, type IconName } from "./icons.tsx";
 import { useResource } from "./live.tsx";
 
 export function Sidebar({ nav, navigate }: { nav: Nav; navigate: Navigate }) {
-  const tripups = useResource(`tripups:${nav.scope}`, (client) => client.tripups(nav.scope));
-  const followups = useResource(`followups:${nav.scope}`, (client) => client.followups(nav.scope));
+  const tripups = useResource(`tripups:${nav.scope}`, (client) => client.tripups(apiScope(nav.scope)));
+  const followups = useResource(`followups:${nav.scope}`, (client) => client.followups(apiScope(nav.scope)));
   const item = (screen: Screen, icon: IconName, label: string, badge?: number) => (
     <button
       key={screen}

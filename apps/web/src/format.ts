@@ -47,6 +47,12 @@ export function agentsLabel(agents: readonly Agent[]): string {
   return agents.map((agent) => AGENT_LABEL[agent]).join(", ");
 }
 
+/** The app's default view: every scope (global skills and every project). The API takes no scope for it. */
+export const ALL_SCOPE = "all";
+
+/** The `scope` query for a view: none for All. */
+export const apiScope = (key: string): string | undefined => (key === ALL_SCOPE ? undefined : key);
+
 export const scopeKeyOf = (scope: Scope) => (scope.kind === "global" ? "global" : `project:${scope.projectId}`);
 
 /** "Global skill" or "Project: name". */

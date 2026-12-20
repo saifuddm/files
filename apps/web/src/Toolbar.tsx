@@ -1,15 +1,17 @@
 import { useEffect, useRef, useState } from "react";
 import type { ScopeSummary } from "@tripup/contracts";
 import type { Nav, Navigate } from "./App.tsx";
-import { ago, count, plural, PROVIDER_LABEL } from "./format.ts";
+import { ago, ALL_SCOPE, count, plural, PROVIDER_LABEL } from "./format.ts";
 import { Icon } from "./icons.tsx";
 import { useLive } from "./live.tsx";
 import { useModels, useProviders, useScopes, useSettings } from "./resources.ts";
 import { Dot, Spinner } from "./ui.tsx";
 
-export const GLOBAL_SCOPE_LABEL = "All projects · global skills";
+export const ALL_SCOPE_LABEL = "All projects and global skills";
+export const GLOBAL_SCOPE_LABEL = "Global skills";
 
 export function scopeLabel(key: string, scopes: readonly ScopeSummary[] | undefined): string {
+  if (key === ALL_SCOPE) return ALL_SCOPE_LABEL;
   if (key === "global") return GLOBAL_SCOPE_LABEL;
   return scopes?.find((scope) => scope.key === key)?.label ?? "…";
 }
@@ -68,7 +70,7 @@ export function Toolbar({ nav, navigate, desktop }: { nav: Nav; navigate: Naviga
         aria-label="Scope"
         onClick={() => setOpen((value) => !value)}
       >
-        <Icon name={nav.scope === "global" ? "globe" : "folder"} size={13} />
+        <Icon name={nav.scope === "global" || nav.scope === ALL_SCOPE ? "globe" : "folder"} size={13} />
         <span className="truncate">{scopeLabel(nav.scope, scopes.data)}</span>
         <Icon name="chevron" size={12} className="text-muted-fg" />
       </button>
@@ -80,7 +82,7 @@ export function Toolbar({ nav, navigate, desktop }: { nav: Nav; navigate: Naviga
           className="no-drag ring-hair absolute top-[34px] z-10 max-h-[70vh] w-[320px] overflow-y-auto rounded-lg bg-bg p-1.5 shadow-[0_8px_24px_-6px_rgb(0_0_0/0.25)]"
           style={{ left: desktop ? 74 : 8 }}
         >
-          <div className="px-2 pt-1.5 pb-0.5 text-[11px] text-muted-fg">Across projects</div>
+          {option(undefined, ALL_SCOPE, ALL_SCOPE_LABEL, scopes.data ? plural(scopes.data.reduce((sum, s) => sum + s.tripups, 0), "trip-up") : "")}
           {option(global, "global", GLOBAL_SCOPE_LABEL, global ? plural(global.tripups, "trip-up") : "")}
           <div className="px-2 pt-1.5 pb-0.5 text-[11px] text-muted-fg">One project</div>
           {projects.map((scope) => option(scope, scope.key, scope.label, plural(scope.sessions, "session")))}
@@ -88,7 +90,7 @@ export function Toolbar({ nav, navigate, desktop }: { nav: Nav; navigate: Naviga
         </div>
       )}
       <span className="flex-1" />
-      <ScanStatus projects={projects.length} scope={nav.scope === "global" ? null : scopeLabel(nav.scope, scopes.data)} />
+      <ScanStatus projects={projects.length} scope={nav.scope === ALL_SCOPE ? null : scopeLabel(nav.scope, scopes.data)} />
       <FixModelButton onClick={() => navigate({ screen: "settings" })} />
     </header>
   );

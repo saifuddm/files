@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { FIX_LADDER, type Followup, type FollowupDetail, type FollowupSession } from "@tripup/contracts";
 import type { Nav, Navigate } from "../App.tsx";
-import { day, FIX_KIND_LABEL, plural, scopeTag, VERDICT_LABEL, VERDICT_TONE } from "../format.ts";
+import { apiScope, day, FIX_KIND_LABEL, plural, scopeTag, VERDICT_LABEL, VERDICT_TONE } from "../format.ts";
 import { useLive, useResource } from "../live.tsx";
 import { useScopes } from "../resources.ts";
 import { scopeLabel } from "../Toolbar.tsx";
@@ -12,7 +12,7 @@ const MIN_AFTER_SQUARES = 10;
 
 export function FollowupsScreen({ nav, navigate }: { nav: Nav; navigate: Navigate }) {
   const scopes = useScopes();
-  const list = useResource(`followups:${nav.scope}`, (client) => client.followups(nav.scope));
+  const list = useResource(`followups:${nav.scope}`, (client) => client.followups(apiScope(nav.scope)));
   const items = [...(list.data ?? [])].sort((a, b) => b.appliedAt.localeCompare(a.appliedAt));
   const selected = items.find((f) => f.proposalId === nav.followup) ?? items[0] ?? null;
 

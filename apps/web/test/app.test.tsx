@@ -48,12 +48,12 @@ describe("trip-ups", () => {
     expect(await screen.findByText("Where it happens")).toBeTruthy();
     expect(screen.getByText("appear-automations")).toBeTruthy();
     expect(screen.getByText("$ sed -n '139,154p' SKILL.md")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Scope" }).textContent).toContain("All projects · global skills");
+    expect(screen.getByRole("button", { name: "Scope" }).textContent).toContain("All projects and global skills");
   });
 
   it("says so when a scope has no trip-ups", async () => {
     renderApp(fakeClient({ tripups: vi.fn(async () => []) }));
-    expect(await screen.findByText(/No trip-ups in All projects · global skills/)).toBeTruthy();
+    expect(await screen.findByText(/No trip-ups in All projects and global skills/)).toBeTruthy();
   });
 
   it("says it is still reading sessions on first launch instead of 'no trip-ups'", async () => {
@@ -116,6 +116,31 @@ describe("trip-ups", () => {
     expect(await screen.findByText(/which Tripup never edits/)).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Generate fix" })).toBeNull();
     expect(screen.getByText("notion-search")).toBeTruthy();
+  });
+
+  it("shows every scope by default, fixable first, with read-only plugin roll-ups grouped at the bottom", async () => {
+    const plugin = (key: string, sessions: number) => summary({ ...readOnlyTripup, key, title: `plugin ${key}: skills unused`, sessions });
+    const project = summary({ ...globalTripup, key: "p1", title: "Project trip-up", scope: { kind: "project", projectId: 1 }, sessions: 2 });
+    const tripups = vi.fn(async () => [plugin("x1", 50), summary(globalTripup), plugin("x2", 40), project]);
+    renderApp(fakeClient({ tripups }));
+    const options = await screen.findAllByRole("option");
+    await waitFor(() => expect(tripups).toHaveBeenCalledWith(undefined));
+    expect(options.map((o) => o.textContent)).toEqual([expect.stringContaining("past the end"), expect.stringContaining("Project trip-up")]);
+    expect(options[1]!.textContent).toContain("Project: Backbone");
+    const group = screen.getByRole("button", { name: /Plugin skills you never use \(read-only\) · 2/ });
+    expect(group.getAttribute("aria-expanded")).toBe("false");
+    await userEvent.click(group);
+    expect(screen.getAllByRole("option").map((o) => o.textContent)).toEqual([
+      expect.stringContaining("past the end"),
+      expect.stringContaining("Project trip-up"),
+      expect.stringContaining("plugin x1"),
+      expect.stringContaining("plugin x2"),
+    ]);
+    // Global skills is its own view, labeled as such.
+    await userEvent.click(screen.getByRole("button", { name: "Scope" }));
+    await userEvent.click(within(screen.getByRole("menu")).getByRole("menuitemradio", { name: /^Global skills/ }));
+    await waitFor(() => expect(tripups).toHaveBeenCalledWith("global"));
+    expect(screen.getByRole("button", { name: "Scope" }).textContent).toContain("Global skills");
   });
 
   it("switches scope from the toolbar menu", async () => {

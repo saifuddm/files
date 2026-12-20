@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import type { ApiClient } from "@tripup/contracts";
+import { ALL_SCOPE } from "./format.ts";
 import { LiveProvider } from "./live.tsx";
 import { FollowupsScreen } from "./screens/Followups.tsx";
 import { SettingsScreen } from "./screens/Settings.tsx";
@@ -23,14 +24,15 @@ export interface Nav {
 
 export type Navigate = (patch: Partial<Nav>) => void;
 
-const SCOPE_STORAGE_KEY = "tripup.scope";
+// v2: the default changed from global skills to All; an old stored default would hide projects.
+const SCOPE_STORAGE_KEY = "tripup.scope.v2";
 
 function initialNav(): Nav {
-  let scope = "global";
+  let scope = ALL_SCOPE;
   try {
-    scope = localStorage.getItem(SCOPE_STORAGE_KEY) ?? "global";
+    scope = localStorage.getItem(SCOPE_STORAGE_KEY) ?? ALL_SCOPE;
   } catch {
-    // Storage unavailable: start at the global scope.
+    // Storage unavailable: start at All.
   }
   const screen = new URLSearchParams(location.search).get("screen");
   return {

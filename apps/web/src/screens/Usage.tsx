@@ -1,7 +1,7 @@
 import { useEffect, useMemo } from "react";
 import { documentLabel, type Agent, type DocumentUsage } from "@tripup/contracts";
 import type { Nav, Navigate } from "../App.tsx";
-import { AGENT_LABEL, ago, count, plural, scopeTag } from "../format.ts";
+import { AGENT_LABEL, ago, apiScope, count, plural, scopeTag } from "../format.ts";
 import { useResource } from "../live.tsx";
 import { useScopes } from "../resources.ts";
 import { scopeLabel } from "../Toolbar.tsx";
@@ -14,7 +14,7 @@ const AGENT_COLOR: Record<Agent, string> = { claude: "var(--tripped)", codex: "v
 
 export function UsageScreen({ nav, navigate }: { nav: Nav; navigate: Navigate }) {
   const scopes = useScopes();
-  const usage = useResource(`usage:${nav.scope}`, (client) => client.usage(nav.scope));
+  const usage = useResource(`usage:${nav.scope}`, (client) => client.usage(apiScope(nav.scope)));
   const sorted = useMemo(
     () => [...(usage.data ?? [])].sort((a, b) => b.touches - a.touches || b.reads - a.reads || a.document.relPath.localeCompare(b.document.relPath)),
     [usage.data],
