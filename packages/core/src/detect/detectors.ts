@@ -15,7 +15,8 @@ export const DETECTOR_VERSIONS: Record<DetectorName | "touches", number> = {
   missing_file: 3,
   reread_loop: 4,
   unused_skill: 2,
-  repeated_correction: 1,
+  // 2: the classify prompt leaves out product and design decisions made while discussing a feature or reviewing code.
+  repeated_correction: 2,
 };
 
 /** The per-session passes, run together whenever a session is (re)detected. */

@@ -80,6 +80,8 @@ export function classifyPrompt(candidates: CandidateMessage[]): string {
     .join("\n\n");
   return `You review messages a developer typed to a coding agent. Find the messages that correct the agent: the developer tells it that something it did, or was about to do, is wrong, and states (or implies) how it should work instead.
 
+Only count corrections of how the agent itself works: its process, tools, commands, communication, scope, or this repository's conventions. Leave out product, design, and spec decisions the developer makes while discussing a feature or reviewing code with the agent (for example "the free plan allows three projects" or "cache this per user"): those are answers and review comments, not corrections of the agent. When unsure, leave the message out.
+
 For each correction, write the rule the agent should follow from now on as one short imperative sentence that would make sense in an AGENTS.md file (for example "Use pnpm, not npm, in this repository."). Leave out one-off requests, new tasks, questions, approvals, and feedback about a single result that is not a reusable rule. appliesTo names the tool or command the rule governs (tool: "shell", "edit", "git", a CLI name, or null) and a short pattern it applies to (for example "npm install", or null).
 
 Return {"corrections": []} when none of the messages is a correction.
