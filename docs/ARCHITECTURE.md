@@ -374,6 +374,7 @@ prompt_acks + shape                                             -- the prompt sh
   | `GET /v1/usage?scope=` | Skills and docs: reads and touches per document and section, by agent |
   | `GET /v1/tripups/:key/fix-prompt?escalateFrom=&member=` | the exact fix prompt, provider, model, prompt `shape`, whether it is local, and whether it is acknowledged |
   | `GET /v1/detect-prompt?scope=project:<id>` | the classification prompt the project's next send would be |
+  | `GET /v1/detect-status` | the detect provider, whether it is local, and the projects whose detect prompt is not yet acknowledged (classification skips them) |
   | `POST /v1/acks` `{ role, scope, provider?, shape? }` | acknowledge the prompt last shown for a role and scope (refused if the provider or shape changed since) |
   | `POST /v1/tripups/:key/fixes` `{ escalateFrom, member? }` | start generating; returns the `generating` proposal, progress as `fix_updated` events |
   | `GET /v1/fixes?tripup=`, `GET /v1/fixes/:id` | proposals with state, diffs, error, raw output |
@@ -389,7 +390,7 @@ prompt_acks + shape                                             -- the prompt sh
 
 ## UI
 
-Toolbar with scope picker (All projects · global skills, then projects) and the fix model; sidebar with Trip-ups, Follow-up, Skills and docs, Settings; Trip-ups list and detail (what the agent had, where it happens per project, what happened, suggested fix diff, apply); Follow-up list and detail (before/after session squares, ladder, keep, revert, escalate, "no session has the fix yet"); Skills and docs (usage per document and section heatmap, touch share per agent); Settings (provider and model per role, effort, follow-up window, sources on or off).
+Toolbar with scope picker (All projects · global skills, then projects) and the fix model; sidebar with Trip-ups, Follow-up, Skills and docs, Settings; Trip-ups list and detail (what the agent had, where it happens per project, what happened, suggested fix diff, apply); Follow-up list and detail (before/after session squares, ladder, keep, revert, escalate, "no session has the fix yet"); Skills and docs (usage per document and section heatmap, touch share per agent); Settings (provider and model per role, effort, follow-up window, sources on or off; with a detect provider that sends prompts off the Mac, the projects waiting for their detect prompt to be reviewed, each with its prompt and an acknowledgement bound to the provider and shape shown). Trip-ups says when repeated corrections are not detected in the current scope for that reason and links to Settings.
 
 ## Testing
 

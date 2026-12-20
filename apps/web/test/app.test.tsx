@@ -303,4 +303,28 @@ describe("settings", () => {
     await userEvent.click(within(detect).getByRole("radio", { name: /Claude Code/ }));
     await waitFor(() => expect(client.updateSettings).toHaveBeenCalledWith({ detect: { provider: "claude", model: null } }));
   });
+
+  it("lists projects waiting for the detect prompt to be reviewed, and acknowledges what was shown", async () => {
+    const waiting = { provider: "claude" as const, local: false, waiting: ["project:1"] };
+    const detectStatus = vi.fn(async () => waiting);
+    const client = renderApp(
+      fakeClient({
+        detectStatus,
+        acknowledge: vi.fn(async () => {
+          waiting.waiting = [];
+          return { role: "detect", scope: "project:1", provider: "claude", acknowledgedAt: "2026-12-20T10:00:00.000Z" };
+        }),
+      }),
+    );
+    // Trip-ups says detection is waiting, and leads to Settings.
+    await userEvent.click(await screen.findByRole("button", { name: "Review in Settings" }));
+    const group = await screen.findByRole("group", { name: "Projects waiting for your OK" });
+    expect(group.textContent).toMatch(/Waiting for your OK in 1 project/);
+    await userEvent.click(within(group).getByRole("button", { name: "Review prompt" }));
+    expect(client.detectPrompt).toHaveBeenCalledWith("project:1");
+    expect((await screen.findByLabelText("Prompt")).textContent).toBe("Classify these messages…");
+    await userEvent.click(screen.getByRole("button", { name: "Send to Claude Code for Backbone" }));
+    await waitFor(() => expect(client.acknowledge).toHaveBeenCalledWith("detect", "project:1", { provider: "claude", shape: "detect-v1" }));
+    await waitFor(() => expect(screen.queryByRole("group", { name: "Projects waiting for your OK" })).toBeNull());
+  });
 });

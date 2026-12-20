@@ -3,7 +3,7 @@ import type { Tripup, TripupDetail } from "@tripup/contracts";
 import type { Nav, Navigate } from "../App.tsx";
 import { AGENT_LABEL, agentsLabel, count, day, DETECTOR_LABEL, plural, scopeTag, tildify } from "../format.ts";
 import { useLive, useResource } from "../live.tsx";
-import { useScopes } from "../resources.ts";
+import { useDetectStatus, useScopes } from "../resources.ts";
 import { scopeLabel } from "../Toolbar.tsx";
 import { Detail, DetailTitle, Failed, ListItem, ListPane, Loading, Notice, Section, Spinner } from "../ui.tsx";
 import { FixPanel } from "./FixPanel.tsx";
@@ -24,6 +24,7 @@ export function TripupsScreen({ nav, navigate }: { nav: Nav; navigate: Navigate 
   return (
     <div className="grid h-full grid-cols-[300px_minmax(0,1fr)]">
       <ListPane label="Trip-ups">
+        <DetectWaiting scope={nav.scope} navigate={navigate} />
         {list.error && !list.data ? (
           <Failed error={list.error} retry={list.reload} />
         ) : !list.data ? (
@@ -54,6 +55,20 @@ export function TripupsScreen({ nav, navigate }: { nav: Nav; navigate: Navigate 
       </ListPane>
       {selected ? <TripupDetailPane key={selected.key} tripupKey={selected.key} nav={nav} navigate={navigate} /> : <div />}
     </div>
+  );
+}
+
+/** Says when repeated corrections are not being detected here because the detect prompt waits for review. */
+function DetectWaiting({ scope, navigate }: { scope: string; navigate: Navigate }) {
+  const status = useDetectStatus();
+  const waiting = status.data?.waiting ?? [];
+  const here = scope.startsWith("project:") ? (waiting.includes(scope) ? 1 : 0) : waiting.length;
+  if (here === 0) return null;
+  return (
+    <Notice action={<button className="btn justify-self-start" onClick={() => navigate({ screen: "settings" })}>Review in Settings</button>}>
+      Repeated corrections aren't detected {scope.startsWith("project:") ? "in this project" : `in ${plural(here, "project")}`} until you review the prompt your detect
+      provider would receive.
+    </Notice>
   );
 }
 

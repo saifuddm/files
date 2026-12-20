@@ -114,6 +114,7 @@ export async function startCore(paths: CorePaths, options: CoreOptions = {}): Pr
       usage: ({ query }) => documentUsage(db, scopeParam(query.scope)),
       fixPrompt: ({ params, query }) => fixes.fixPromptPreview(params.key!, query.escalateFrom ? Number(query.escalateFrom) : null, query.member ?? null),
       detectPrompt: ({ query }) => fixes.detectPromptPreview(query.scope ?? ""),
+      detectStatus: () => fixes.detectStatus(),
       acknowledge: ({ body }) => {
         const { role, scope, provider, shape } = body as { role: "detect" | "fix"; scope: string; provider?: ProviderId | null; shape?: string };
         return fixes.acknowledge(role, scope, { provider: provider ?? null, ...(shape === undefined ? {} : { shape }) });

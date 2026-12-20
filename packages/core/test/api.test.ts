@@ -243,6 +243,22 @@ describe("fixes through the API", () => {
     expect(events).toContainEqual({ type: "fix_updated", proposalId: proposal.id, tripupKey: tripup!.key, status: "failed" });
   });
 
+  it("reports which projects wait for their detect prompt to be acknowledged", async () => {
+    const { core, client } = await coreWithTripup();
+    try {
+      expect(await client.detectStatus()).toEqual({ provider: null, local: false, waiting: [] });
+      await client.updateSettings({ detect: { provider: "claude", model: null } });
+      const projects = (await client.scopes()).filter((s) => s.scope.kind === "project").map((s) => s.key);
+      expect(projects.length).toBeGreaterThan(0);
+      expect(await client.detectStatus()).toEqual({ provider: "claude", local: false, waiting: projects });
+      const preview = await client.detectPrompt(projects[0]!);
+      await client.acknowledge("detect", projects[0]!, { provider: preview.provider, shape: preview.shape });
+      expect((await client.detectStatus()).waiting).toEqual(projects.slice(1));
+    } finally {
+      await core.close();
+    }
+  });
+
   it("fixes one member of an unused-skill roll-up at a time", async () => {
     const { core, client, skill, replies } = await coreWithTripup();
     try {

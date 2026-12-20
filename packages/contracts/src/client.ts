@@ -107,6 +107,7 @@ export function createApiClient(options: ApiClientOptions) {
     usage: (scope?: string) => call("usage", { query: { scope } }),
     fixPrompt: (key: string, escalateFrom?: number, member?: string) => call("fixPrompt", { params: { key }, query: { escalateFrom, member } }),
     detectPrompt: (scope: string) => call("detectPrompt", { query: { scope } }),
+    detectStatus: () => call("detectStatus"),
     /**
      * Acknowledges the prompt last shown for this role and scope. Pass the preview (or its provider
      * and shape) so the core refuses if the provider or prompt changed since it was shown.

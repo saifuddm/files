@@ -195,6 +195,8 @@ export function fakeClient(overrides: Partial<Record<keyof ApiClient, unknown>> 
     tripup: vi.fn(async (key: string) => (key === readOnlyTripup.key ? readOnlyTripup : globalTripup)),
     usage: vi.fn(async () => []),
     fixPrompt: vi.fn(async () => preview),
+    detectPrompt: vi.fn(async (scope: string) => ({ ...preview, role: "detect" as const, scope: { kind: "project" as const, projectId: Number(scope.split(":")[1]) }, prompt: "Classify these messages…", shape: "detect-v1" })),
+    detectStatus: vi.fn(async () => ({ provider: null, local: false, waiting: [] as string[] })),
     acknowledge: vi.fn(async () => ({ role: "fix", scope: "global", provider: "claude", acknowledgedAt: "2026-12-20T10:00:00.000Z" })),
     generateFix: vi.fn(async () => proposal({ status: "generating", kind: null, summary: null, rationale: null, changes: [] })),
     fixes: vi.fn(async () => [] as FixProposal[]),

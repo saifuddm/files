@@ -111,6 +111,18 @@ export const AckRequest = z.object({ role: ProviderRole, scope: z.string(), prov
 /** The user saw the prompt for this role and scope and agreed to send it to this provider. */
 export const Ack = z.object({ role: ProviderRole, scope: z.string(), provider: ProviderId, acknowledgedAt: z.string() });
 export type Ack = z.infer<typeof Ack>;
+/**
+ * Whether repeated-correction detection is waiting for the user: with a provider that sends prompts
+ * off this Mac, a project's sessions are classified only after its detect prompt is acknowledged.
+ */
+export const DetectStatus = z.object({
+  provider: ProviderId.nullable(),
+  /** The detect model runs on this Mac: no acknowledgement is needed. */
+  local: z.boolean(),
+  /** Project scope keys whose detect prompt has not been acknowledged for this provider (empty when local or off). */
+  waiting: z.array(z.string()),
+});
+export type DetectStatus = z.infer<typeof DetectStatus>;
 export const GenerateFixRequest = z.object({
   /** A failed (or failing) proposal this one escalates from: the next rung of the ladder. */
   escalateFrom: z.number().int().nullable().optional(),
@@ -137,6 +149,7 @@ export const API = {
     response: PromptPreview,
   },
   detectPrompt: { method: "GET", path: "/v1/detect-prompt", query: z.object({ scope: z.string() }), response: PromptPreview },
+  detectStatus: { method: "GET", path: "/v1/detect-status", response: DetectStatus },
   acknowledge: { method: "POST", path: "/v1/acks", body: AckRequest, response: Ack },
   generateFix: { method: "POST", path: "/v1/tripups/:key/fixes", body: GenerateFixRequest, response: FixProposal },
   fixes: { method: "GET", path: "/v1/fixes", query: z.object({ tripup: z.string().optional() }), response: z.array(FixProposal) },

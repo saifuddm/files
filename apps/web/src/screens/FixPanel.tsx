@@ -203,23 +203,42 @@ function ProposalView({ proposal, by }: { proposal: FixProposal; by: string }) {
   );
 }
 
-function PromptConsent({ preview, busy, onSend, onCancel }: { preview: PromptPreview; busy: boolean; onSend: () => void; onCancel: () => void }) {
+/** The exact prompt a provider would get, shown before the first send for a role and scope; sending acknowledges what was shown. */
+export function PromptConsent({
+  preview,
+  busy,
+  onSend,
+  onCancel,
+  scopeLabel,
+}: {
+  preview: PromptPreview;
+  busy: boolean;
+  onSend: () => void;
+  onCancel: () => void;
+  /** For detect prompts: the project's name. */
+  scopeLabel?: string;
+}) {
   const provider = preview.provider ? PROVIDER_LABEL[preview.provider] : "the provider";
   const vendor = preview.provider === "codex" ? "OpenAI" : preview.provider === "ollama" ? "Ollama's cloud" : "Anthropic";
+  const detect = preview.role === "detect";
   return (
     <div className="ring-hair grid gap-2.5 rounded-lg p-3">
-      <div className="text-xs font-medium">Before the first fix in this scope, here is exactly what Tripup sends</div>
+      <div className="text-xs font-medium">
+        {detect ? `Before Tripup looks for corrections in ${scopeLabel ?? "this project"}, here is what it sends` : "Before the first fix in this scope, here is exactly what Tripup sends"}
+      </div>
       <p className="m-0 max-w-[64ch] text-xs text-pretty text-muted-fg">
         {provider}
-        {preview.model ? ` (${preview.model})` : ""} receives this prompt and sends it to {vendor}. It includes evidence excerpts from your sessions and the content of the
-        documents it would change. You're asked once per scope and provider.
+        {preview.model ? ` (${preview.model})` : ""} receives this prompt and sends it to {vendor}.{" "}
+        {detect
+          ? "Each new session's messages that look like corrections are sent like this sample. You're asked once per project and provider."
+          : "It includes evidence excerpts from your sessions and the content of the documents it would change. You're asked once per scope and provider."}
       </p>
       <pre className="box m-0 max-h-72 overflow-y-auto" aria-label="Prompt">
         {preview.prompt}
       </pre>
       <div className="flex gap-2">
         <button className="btn btn-primary" disabled={busy} onClick={onSend}>
-          Send to {provider} and generate
+          {detect ? `Send to ${provider} for ${scopeLabel ?? "this project"}` : `Send to ${provider} and generate`}
         </button>
         <button className="btn" disabled={busy} onClick={onCancel}>
           Cancel

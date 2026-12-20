@@ -6,6 +6,7 @@ import {
   scopeKey,
   type Ack,
   type CoreEvent,
+  type DetectStatus,
   type FixChangeView,
   type FixKind,
   type FixProposal,
@@ -131,6 +132,16 @@ export class FixService {
     if (!scope || scope.kind !== "project") throw new CoreError("bad_request", "repeated_correction runs per project: pass scope=project:<id>");
     const prompt = detectPromptSample(this.db, scope.projectId) ?? "(No session in this project has a message that looks like a correction yet, so there is nothing to send.)";
     return this.preview("detect", scope, prompt);
+  }
+
+  /** Which projects repeated-correction detection skips until their detect prompt is acknowledged (detect/run.ts). */
+  async detectStatus(): Promise<DetectStatus> {
+    const choice = await this.options.settings.resolve("detect");
+    if (!choice) return { provider: null, local: false, waiting: [] };
+    if (choice.local) return { provider: choice.provider.id, local: true, waiting: [] };
+    const projects = this.db.prepare("SELECT id FROM projects ORDER BY id").all() as Array<{ id: number }>;
+    const waiting = projects.map((p) => scopeKey({ kind: "project", projectId: p.id })).filter((key) => !isAcknowledged(this.db, "detect", key, choice.provider.id));
+    return { provider: choice.provider.id, local: false, waiting };
   }
 
   /**

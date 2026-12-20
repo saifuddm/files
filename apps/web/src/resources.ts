@@ -12,3 +12,6 @@ export const useProviders = () => useResource("providers", (client) => client.pr
 
 export const useModels = (provider: ProviderId | null) =>
   useResource(provider && `models:${provider}`, (client) => client.models(provider!), { live: false });
+
+/** Projects whose repeated-correction detection waits for the user to review the detect prompt. */
+export const useDetectStatus = () => useResource("detect-status", (client) => client.detectStatus());

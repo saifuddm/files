@@ -1,8 +1,9 @@
 import { useState } from "react";
-import { Agent, Effort, ProviderId, type ProviderRole, type ProviderStatus, type Settings, type SettingsPatch } from "@tripup/contracts";
+import { Agent, Effort, ProviderId, type PromptPreview, type ProviderRole, type ProviderStatus, type Settings, type SettingsPatch } from "@tripup/contracts";
 import { AGENT_LABEL, PROVIDER_LABEL } from "../format.ts";
 import { useLive } from "../live.tsx";
-import { useModels, useProviders, useSettings } from "../resources.ts";
+import { useDetectStatus, useModels, useProviders, useScopes, useSettings } from "../resources.ts";
+import { PromptConsent } from "./FixPanel.tsx";
 import { Dot, Failed, Loading } from "../ui.tsx";
 
 const ROLES: Array<{ role: ProviderRole; title: string; sub: string; none: string | null }> = [
@@ -93,6 +94,7 @@ export function SettingsScreen() {
               )}
             </div>
             <RoleOptions role={role} settings={s} saving={saving} save={save} />
+            {role === "detect" && <DetectConsent />}
           </div>
         ))}
 
@@ -199,6 +201,73 @@ function RoleOptions({ role, settings, saving, save }: { role: ProviderRole; set
         </span>
       )}
       <span className="text-[11px] text-muted-fg">{!cli ? "Runs on this Mac; nothing leaves it." : role === "fix" ? "Effort applies to every Claude Code and Codex run." : "Uses the effort set for fixes below."}</span>
+    </div>
+  );
+}
+
+/**
+ * With a detect provider that sends prompts off this Mac, each project's sessions are classified only
+ * after its prompt is acknowledged (detect/run.ts): list the projects that wait, and let the user
+ * review a project's prompt and allow it, bound to the provider and prompt shape shown.
+ */
+export function DetectConsent() {
+  const status = useDetectStatus();
+  const scopes = useScopes();
+  const { client, refresh } = useLive();
+  const [open, setOpen] = useState<{ key: string; preview: PromptPreview } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const waiting = status.data?.waiting ?? [];
+  if (!status.data || status.data.local || !status.data.provider || waiting.length === 0) return null;
+  const label = (key: string) => scopes.data?.find((s) => s.key === key)?.label ?? key;
+  const act = async (action: () => Promise<void>) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await action();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+      refresh();
+    }
+  };
+  return (
+    <div className="grid gap-2" role="group" aria-label="Projects waiting for your OK">
+      <p className="m-0 max-w-[64ch] text-xs text-pretty text-warning">
+        Waiting for your OK in {waiting.length === 1 ? "1 project" : `${waiting.length} projects`}: repeated corrections aren't detected there until you review what{" "}
+        {PROVIDER_LABEL[status.data.provider]} would receive.
+      </p>
+      {open ? (
+        <PromptConsent
+          preview={open.preview}
+          busy={busy}
+          scopeLabel={label(open.key)}
+          onCancel={() => setOpen(null)}
+          onSend={() =>
+            act(async () => {
+              await client.acknowledge("detect", open.key, { provider: open.preview.provider, shape: open.preview.shape });
+              setOpen(null);
+            })
+          }
+        />
+      ) : (
+        <ul className="m-0 grid list-none gap-1 p-0">
+          {waiting.map((key) => (
+            <li key={key} className="flex items-center gap-2 text-xs">
+              <span className="min-w-0 truncate">{label(key)}</span>
+              <button className="btn" disabled={busy} onClick={() => act(async () => setOpen({ key, preview: await client.detectPrompt(key) }))}>
+                Review prompt
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {error && (
+        <p className="m-0 text-xs text-danger" role="alert">
+          {error}
+        </p>
+      )}
     </div>
   );
 }
