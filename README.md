@@ -23,6 +23,7 @@ pnpm install
 pnpm typecheck
 pnpm test
 pnpm --filter @tripup/core ingest:real   # ingest this Mac's logs into a temp data dir and print counts
+pnpm --filter @tripup/core eval:live      # live eval of fixes and detection with claude and codex on temp copies (~40 provider calls)
 node apps/cli/src/main.ts --help           # run the CLI from source
 pnpm --filter @tripup/cli build          # bundle it to apps/cli/dist/tripup.mjs (+ ingest-worker.mjs)
 ```

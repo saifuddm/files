@@ -8,7 +8,8 @@
   },
   "scripts": {
     "ingest:real": "node scripts/ingest-real.ts",
-    "tripups:real": "node scripts/tripups-real.ts"
+    "tripups:real": "node scripts/tripups-real.ts",
+    "eval:live": "node scripts/eval-live.ts"
   },
   "dependencies": {
     "@tripup/contracts": "workspace:*",
