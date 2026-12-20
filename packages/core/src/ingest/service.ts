@@ -29,6 +29,11 @@ export interface IngestOptions {
   /** Periodic sweep interval; 0 disables it. Default 5 minutes. */
   intervalMs?: number;
   debounceMs?: number;
+  /**
+   * The ingest worker's entry file. Default: `./worker.ts` next to this module, which is right when
+   * Node runs the sources. A bundle (the CLI, Electron) emits the worker as its own file and passes it.
+   */
+  workerUrl?: URL;
   onStart?: () => void;
   onProgress?: (done: number, total: number) => void;
   onSweep?: (stats: SweepStats) => void;
@@ -49,7 +54,7 @@ interface Pending {
 }
 
 export function startIngest(paths: CorePaths, options: IngestOptions = {}): IngestService {
-  const worker = new Worker(new URL("./worker.ts", import.meta.url), { workerData: { paths, classify: options.classify ?? true } satisfies WorkerData });
+  const worker = new Worker(options.workerUrl ?? new URL("./worker.ts", import.meta.url), { workerData: { paths, classify: options.classify ?? true } satisfies WorkerData });
   const watchers = new Map<string, FSWatcher>();
   let nextId = 1;
   let running: Pending | null = null;
