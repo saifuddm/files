@@ -14,16 +14,16 @@ export function realpathOrNull(path: string): string | null {
 /**
  * The realpath of a path that may not exist: the nearest existing ancestor's realpath with the rest
  * appended, so a missing file under a symlinked directory (`/tmp/x` → `/private/tmp/x`, a skill
- * symlinked into ~/.claude/skills) still matches the catalog's realpaths.
+ * symlinked into ~/.claude/skills) matches the catalog's realpaths, and a new file is checked where
+ * it would land. Null when no ancestor resolves.
  */
-export function realpathOfMaybeMissing(path: string): string {
-  const normalized = normalize(path);
+export function realpathOfMaybeMissing(path: string): string | null {
   const rest: string[] = [];
-  for (let dir = normalized; ; dir = dirname(dir)) {
+  for (let dir = normalize(path); ; dir = dirname(dir)) {
     const real = realpathOrNull(dir);
-    if (real !== null) return rest.length === 0 ? real : join(real, ...rest.reverse());
-    if (dirname(dir) === dir) return normalized;
-    rest.push(basename(dir));
+    if (real !== null) return join(real, ...rest);
+    if (dirname(dir) === dir) return null;
+    rest.unshift(basename(dir));
   }
 }
 

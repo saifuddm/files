@@ -156,7 +156,7 @@ Shapes are defined in `packages/contracts/src/events.ts`. Every event has `kind`
 
 | Kind | Fields |
 |---|---|
-| `read` | `path` (realpath where the file exists), `startLine`, `endLine` (null = to end), `fromEnd`, `whole`, `exact`, `rangeShared`, `via` (`Read`, `shell:sed`, `view_file`, …); result columns `resultLines`, `evidence` |
+| `read` | `path` (realpath; for a missing file, its nearest existing ancestor's realpath plus the rest, so `/tmp/x` and paths under symlinked skill dirs match the catalog), `startLine`, `endLine` (null = to end), `fromEnd`, `whole`, `exact`, `rangeShared`, `via` (`Read`, `shell:sed`, `view_file`, …); result columns `resultLines`, `evidence` |
 | `search` | `path`, `pattern`, `via` |
 | `skill_load` | `name`, `via` (`Skill`, `slash_command`, `codex_skill`) |
 | `exec` | `command`, `cwd`, `parsed`; result columns `exitCode`, `resultError` |

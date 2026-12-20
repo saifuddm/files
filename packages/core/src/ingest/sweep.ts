@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, normalize } from "node:path";
 import type { Agent, SweepStats } from "@tripup/contracts";
 import { discoverGlobalDocuments, discoverProjectDocuments, globalRoots, PROJECT_SKILL_DIRS, type CatalogFile } from "../catalog/discover.ts";
 import { CatalogStore } from "../catalog/store.ts";
@@ -75,7 +75,7 @@ export class Sweeper {
       realpath: (path) => {
         let real = this.realpaths.get(path);
         if (real === undefined) {
-          real = realpathOfMaybeMissing(path);
+          real = realpathOfMaybeMissing(path) ?? normalize(path);
           this.realpaths.set(path, real);
         }
         return real;

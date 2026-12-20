@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, normalize, relative } from "node:path";
+import { readFileSync } from "node:fs";
+import { isAbsolute, normalize, relative } from "node:path";
 import { APPLICABLE_FIX_KINDS, type FixChange, type FixProposalOutput, type FixProviderOutput, type Scope } from "@tripup/contracts";
 import type { Db } from "../db/open.ts";
-import { realpathOrNull } from "../fs.ts";
+import { realpathOfMaybeMissing, realpathOrNull } from "../fs.ts";
 
 /**
  * Fix targets (docs/ARCHITECTURE.md, Fixes): which files a proposal may change and what each change
@@ -85,20 +85,6 @@ function scopeDocuments(db: Db, scope: Scope): ScopeDocument[] {
   return rows.map((row) => ({ path: row.path, readOnly: row.read_only === 1, skillDir: row.skill_dir }));
 }
 
-/** The realpath a not-yet-existing path would have: its nearest existing ancestor, realpath'd, plus the rest. */
-function resolveNewPath(path: string): string | null {
-  const missing: string[] = [];
-  let dir = path;
-  while (!existsSync(dir)) {
-    missing.unshift(basename(dir));
-    const parent = dirname(dir);
-    if (parent === dir) return null;
-    dir = parent;
-  }
-  const real = realpathOrNull(dir);
-  return real ? join(real, ...missing) : null;
-}
-
 const inside = (child: string, parent: string) => {
   const rel = relative(parent, child);
   return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
@@ -148,7 +134,7 @@ export function planChanges(db: Db, scope: Scope, output: FixProposalOutput): Pl
       planned = { path: real, newFile: false, before, after, baseHash: sha256(before) };
     } else {
       if (real) throw new FixRejected(`${change.path}: already exists; change existing files with edits`);
-      const target = resolveNewPath(requested);
+      const target = realpathOfMaybeMissing(requested);
       if (!target || !skillDirs.some((dir) => inside(target, dir))) {
         throw new FixRejected(`${change.path}: new files may only be created inside a user-authored skill directory in this scope`);
       }
