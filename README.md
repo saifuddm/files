@@ -9,10 +9,10 @@ Everything runs on your Mac. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) fo
 ```text
 packages/
   contracts/   zod schemas and types shared by every package
-  core/        ingest worker, sources, catalog, projects, SQLite
+  core/        ingest worker, sources, catalog, projects, detectors, fixes, HTTP API, SQLite
+apps/
+  cli/         the `tripup` command and `tripup mcp`
 ```
-
-The CLI, MCP server, web UI, and Electron shell are added in later phases.
 
 ## Development
 
@@ -23,6 +23,8 @@ pnpm install
 pnpm typecheck
 pnpm test
 pnpm --filter @tripup/core ingest:real   # ingest this Mac's logs into a temp data dir and print counts
+node apps/cli/src/main.ts --help           # run the CLI from source
+pnpm --filter @tripup/cli build          # bundle it to apps/cli/dist/tripup.mjs (+ ingest-worker.mjs)
 ```
 
 The data dir defaults to `~/Library/Application Support/Tripup`; set `TRIPUP_DATA_DIR` to use another one.
