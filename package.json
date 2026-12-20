@@ -1,23 +1,18 @@
 {
-  "name": "files",
+  "name": "tripup",
   "private": true,
   "type": "module",
-  "workspaces": [
-    "apps/*",
-    "packages/*"
-  ],
+  "packageManager": "pnpm@11.13.0",
+  "engines": {
+    "node": ">=24"
+  },
   "scripts": {
-    "watcher": "bun run ./apps/watcher/src/index.ts",
-    "worker": "bun run ./apps/worker/src/index.ts",
-    "worker:scratch": "bun run ./apps/worker/src/scratch.ts",
-    "db:push": "bunx drizzle-kit push",
-    "typecheck": "bunx tsc -p tsconfig.json --noEmit"
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
   },
   "devDependencies": {
-    "@types/bun": "latest",
-    "@types/pg": "^8.18.0",
-    "drizzle-kit": "^0.31.9",
-    "tsx": "^4.21.0",
-    "typescript": "^5"
+    "@types/node": "^24.19.5",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
   }
 }
