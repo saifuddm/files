@@ -11,6 +11,16 @@ import { LOCK_FILE_NAME, LOCK_PID_FILE_NAME } from "./paths.ts";
  * the owner for the error message only. Keep the returned handle referenced: a collected handle
  * closes its connection and drops the lock.
  */
+/** Another process holds the core lock. */
+export class CoreLockedError extends Error {
+  readonly ownerPid: number | null;
+  constructor(ownerPid: number | null) {
+    super(`another Tripup core is running (pid ${ownerPid ?? "unknown"})`);
+    this.name = "CoreLockedError";
+    this.ownerPid = ownerPid;
+  }
+}
+
 export function acquireCoreLock(dataDir: string): { release(): void } {
   const path = join(dataDir, LOCK_FILE_NAME);
   const pidPath = join(dataDir, LOCK_PID_FILE_NAME);
@@ -21,8 +31,7 @@ export function acquireCoreLock(dataDir: string): { release(): void } {
   } catch (error) {
     db.close();
     if (/locked|busy/i.test((error as Error).message)) {
-      const owner = readPid(pidPath);
-      throw new Error(`another Tripup core is running (pid ${owner ?? "unknown"})`);
+      throw new CoreLockedError(readPid(pidPath));
     }
     throw error;
   }

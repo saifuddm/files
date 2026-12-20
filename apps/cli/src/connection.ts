@@ -1,13 +1,18 @@
 import { createApiClient, type ApiClient } from "@tripup/contracts";
-import { connectToCore, startCore, type CoreOptions } from "@tripup/core";
+import { acquireCore, connectToCore, CoreLockedError, type CoreOptions } from "@tripup/core";
 import { CliError, type Context } from "./context.ts";
 
 /**
  * How a command reaches the core (docs/ARCHITECTURE.md, Process model). A running core (the app,
  * `tripup serve`) is found through core.json. Without one, the command starts a core in this process
- * for its own duration: it takes the core lock, never sweeps on its own, never watches, and closes
- * when the command ends. Callers say which happened, since data may be as old as the last scan.
+ * for its own duration: it takes the core lock, never sweeps on its own, never watches, never
+ * publishes core.json (nothing else may rely on a core that closes when the command ends), and
+ * closes when the command ends. While another command's core holds the lock, the command waits for
+ * it (up to LOCK_WAIT_MS). Callers say which happened, since data may be as old as the last scan.
  */
+
+/** How long a command waits for another command's in-process core to finish. */
+export const LOCK_WAIT_MS = 30_000;
 
 export type Via = "running" | "in_process";
 
@@ -52,20 +57,22 @@ export async function withCore<T>(ctx: Context, need: Need, fn: (connection: Con
 }
 
 async function runInProcess<T>(ctx: Context, fn: (connection: Connection) => Promise<T>): Promise<T> {
-  let core;
+  let acquired;
   try {
-    core = await startCore(
+    acquired = await acquireCore(
       { home: ctx.home, dataDir: ctx.dataDir },
-      coreOptionsFor(ctx, { initialSweep: false, watch: false, intervalMs: 0 }),
+      coreOptionsFor(ctx, { initialSweep: false, watch: false, intervalMs: 0, publish: false }),
+      { waitMs: ctx.lockWaitMs ?? LOCK_WAIT_MS },
     );
   } catch (error) {
-    // Another core took the lock between our check and our start: use it instead.
-    if (/another Tripup core is running/.test((error as Error).message)) {
-      const running = await findRunning(ctx, 5000);
-      if (running) return fn({ client: running, via: "running" });
+    if (error instanceof CoreLockedError) {
+      throw new CliError("conflict", `${error.message}: another tripup command is using ${ctx.dataDir}; try again when it finishes`);
     }
     throw error;
   }
+  // A core started (and published) meanwhile: use it.
+  if (acquired.kind === "attached") return fn({ client: acquired.client, via: "running" });
+  const { core } = acquired;
   try {
     return await fn({ client: createApiClient({ baseUrl: core.url, token: core.info.token }), via: "in_process" });
   } finally {
@@ -73,15 +80,9 @@ async function runInProcess<T>(ctx: Context, fn: (connection: Connection) => Pro
   }
 }
 
-/** The running core's client, waiting up to `waitMs` for one that holds the lock but has not written core.json yet. */
-async function findRunning(ctx: Context, waitMs = 0): Promise<ApiClient | null> {
-  const deadline = Date.now() + waitMs;
-  for (;;) {
-    const found = connectToCore(ctx.dataDir);
-    if (found) return found.client;
-    if (Date.now() >= deadline) return null;
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
+/** The running (published) core's client. */
+async function findRunning(ctx: Context): Promise<ApiClient | null> {
+  return connectToCore(ctx.dataDir)?.client ?? null;
 }
 
 /** One line for human output when the command did not use a running core. */

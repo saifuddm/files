@@ -131,6 +131,33 @@ describe("commands without a running core", () => {
   });
 });
 
+describe("command-scoped cores", () => {
+  it("never publish core.json; another command waits for one to finish instead of using it", async () => {
+    const { ctx, json, home, dataDir } = testContext();
+    // Another command's in-process core, mid-command.
+    const other = await startCore({ home, dataDir }, { watch: false, intervalMs: 0, initialSweep: false, classify: false, providers: fakeProviders(), publish: false });
+    expect(connectToCore(dataDir)).toBeNull();
+    // Work that outlives this command never lands on it.
+    expect((await json("fix", "generate", "abcd1234")).code).toBe(3);
+    const waiting = json("status");
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await other.close();
+    const status = await waiting;
+    expect(status.code).toBe(0);
+    expect(status.body).toMatchObject({ ok: true, data: { pid: process.pid } });
+    // Gives up with a clear message when the other command takes too long.
+    const held = await startCore({ home, dataDir }, { watch: false, intervalMs: 0, initialSweep: false, classify: false, providers: fakeProviders(), publish: false });
+    try {
+      ctx.lockWaitMs = 300;
+      const refused = await json("status");
+      expect(refused.code).toBe(1);
+      expect(refused.body.error).toMatchObject({ code: "conflict", message: expect.stringMatching(/another tripup command is using/) });
+    } finally {
+      await held.close();
+    }
+  });
+});
+
 describe("fixes from the CLI", () => {
   it("needs an acknowledgement, generates with --wait, and applies and reverts only after a person confirms at a terminal", async () => {
     const t = testContext();

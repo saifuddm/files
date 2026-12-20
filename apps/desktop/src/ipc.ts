@@ -21,6 +21,8 @@ export const IPC = {
 /** Messages from the core utilityProcess to the main process. */
 export type CoreProcessMessage =
   | { type: "ready"; baseUrl: string; token: string; attached: boolean }
+  /** The attached core stopped: taking over or attaching to the next. */
+  | { type: "starting" }
   | { type: "failed"; message: string };
 
 /** Messages from the main process to the core utilityProcess. */

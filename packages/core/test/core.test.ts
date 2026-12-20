@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { startCore } from "../src/index.ts";
+import { connectToCore, holdCore, startCore, type Connection } from "../src/index.ts";
 import { acquireCoreLock } from "../src/lock.ts";
 import { LOCK_PID_FILE_NAME } from "../src/paths.ts";
 import { startIngest } from "../src/ingest/service.ts";
@@ -86,5 +86,66 @@ describe("startCore", () => {
     await expect(ingest.sweep()).rejects.toThrow();
     await expect(ingest.sweep()).rejects.toThrow();
     await ingest.close();
+  });
+});
+
+describe("holdCore", () => {
+  const quiet = { watch: false, intervalMs: 0, initialSweep: false, classify: false } as const;
+
+  async function until<T>(get: () => T | undefined, ms = 5000): Promise<T> {
+    const deadline = Date.now() + ms;
+    for (;;) {
+      const value = get();
+      if (value !== undefined) return value;
+      if (Date.now() > deadline) throw new Error("timed out");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  }
+
+  it("never publishes a command-scoped core, waits it out, then owns the core", async () => {
+    const home = tempDir();
+    const dataDir = tempDir();
+    const temporary = await startCore({ home, dataDir }, { ...quiet, providers: fakeProviders(), publish: false });
+    expect(connectToCore(dataDir)).toBeNull();
+    const ready: Connection[] = [];
+    const failed: string[] = [];
+    const holder = holdCore({ home, dataDir }, { ...quiet, providers: fakeProviders() }, { onReady: (c) => ready.push(c), onFailed: (m) => failed.push(m) }, { pollMs: 20 });
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      expect(ready).toEqual([]); // not attached to a core that is about to close
+      await temporary.close();
+      const own = await until(() => ready[0]);
+      expect(own.attached).toBe(false);
+      expect(connectToCore(dataDir)?.info.token).toBe(own.token);
+      expect(failed).toEqual([]);
+    } finally {
+      await holder.close();
+    }
+    expect(connectToCore(dataDir)).toBeNull();
+  });
+
+  it("attaches to a published core and takes over when it stops", async () => {
+    const home = tempDir();
+    const dataDir = tempDir();
+    const serve = await startCore({ home, dataDir }, { ...quiet, providers: fakeProviders() });
+    const ready: Connection[] = [];
+    let connecting = 0;
+    const holder = holdCore(
+      { home, dataDir },
+      { ...quiet, providers: fakeProviders() },
+      { onReady: (c) => ready.push(c), onConnecting: () => connecting++, onFailed: (m) => expect.fail(m) },
+      { pollMs: 20 },
+    );
+    try {
+      expect(await until(() => ready[0])).toEqual({ baseUrl: serve.url, token: serve.info.token, attached: true });
+      await serve.close();
+      const own = await until(() => ready[1]);
+      expect(connecting).toBe(1);
+      expect(own.attached).toBe(false);
+      const response = await fetch(`${own.baseUrl}/v1/status`, { headers: { authorization: `Bearer ${own.token}` } });
+      expect(response.status).toBe(200);
+    } finally {
+      await holder.close();
+    }
   });
 });

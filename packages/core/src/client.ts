@@ -12,7 +12,7 @@ export function connectToCore(dataDir = defaultDataDir()): { info: CoreInfo; cli
   return { info, client: createApiClient({ baseUrl: `http://127.0.0.1:${info.port}`, token: info.token }) };
 }
 
-function isAlive(pid: number): boolean {
+export function isAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;

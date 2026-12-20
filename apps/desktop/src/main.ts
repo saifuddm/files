@@ -50,7 +50,8 @@ function startCoreProcess() {
     if (message.type === "ready") {
       if (message.attached) log("attached to a core that was already running");
       setCoreState({ state: "ready", baseUrl: message.baseUrl, token: message.token });
-    } else setCoreState({ state: "failed", message: message.message });
+    } else if (message.type === "starting") setCoreState({ state: "starting" });
+    else setCoreState({ state: "failed", message: message.message });
   });
   child.on("exit", (code) => {
     if (core === child) core = null;

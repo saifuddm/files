@@ -25,6 +25,12 @@ export interface CoreOptions extends Omit<IngestOptions, "onStart" | "onSweep" |
   providers?: Providers;
   /** Every change the core broadcasts on /v1/events, for in-process callers. */
   onEvent?: (event: CoreEvent) => void;
+  /**
+   * Write core.json so the CLI, `tripup mcp`, and the app find and use this core. Default true. A
+   * command-scoped core (the CLI's in-process core) passes false: it closes when its command ends,
+   * so nothing else may rely on it; others wait for its lock instead (`holdCore`, `withCore`).
+   */
+  publish?: boolean;
   /** Browser origins allowed to call the API (CORS). Default: the Vite dev server and the desktop app (`DEFAULT_ALLOWED_ORIGINS`). */
   allowedOrigins?: readonly string[];
 }
@@ -136,8 +142,10 @@ export async function startCore(paths: CorePaths, options: CoreOptions = {}): Pr
     const port = await server.listen();
     cleanups.push(() => server.close());
     const info: CoreInfo = { pid: process.pid, port, token, startedAt, version: CORE_VERSION, dataDir: paths.dataDir };
-    writeCoreInfo(paths.dataDir, info);
-    cleanups.push(() => removeCoreInfo(paths.dataDir, info));
+    if (options.publish !== false) {
+      writeCoreInfo(paths.dataDir, info);
+      cleanups.push(() => removeCoreInfo(paths.dataDir, info));
+    }
     if (options.initialSweep !== false) background();
 
     let closed: Promise<void> | null = null;

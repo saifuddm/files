@@ -1,7 +1,7 @@
 import type { ParseArgsOptionsConfig } from "node:util";
 import { ProviderId, ProviderRole, scopeKey, type ApiClient, type Settings, type SettingsPatch } from "@tripup/contracts";
-import { connectToCore, startCore, type Core } from "@tripup/core";
-import { coreOptionsFor, viaNote, withCore } from "./connection.ts";
+import { acquireCore, connectToCore, CoreLockedError, type Core } from "@tripup/core";
+import { coreOptionsFor, LOCK_WAIT_MS, viaNote, withCore } from "./connection.ts";
 import { CliError, usageError, type Context } from "./context.ts";
 import { shortKey, table, tildify } from "./format.ts";
 import { runMcpServer } from "./mcp.ts";
@@ -358,11 +358,13 @@ async function sampleTripup(client: ApiClient, scope: string, key: string | unde
 }
 
 async function serve(ctx: Context, args: Args): Promise<null> {
+  const conflict = (pid: number, port: number) => new CliError("conflict", `a Tripup core is already running for ${ctx.dataDir} (pid ${pid}, port ${port})`);
   const running = connectToCore(ctx.dataDir);
-  if (running) throw new CliError("conflict", `a Tripup core is already running for ${ctx.dataDir} (pid ${running.info.pid}, port ${running.info.port})`);
-  let core: Core;
+  if (running) throw conflict(running.info.pid, running.info.port);
+  let acquired;
   try {
-    core = await startCore(
+    // Waits out another command's in-process core.
+    acquired = await acquireCore(
       { home: ctx.home, dataDir: ctx.dataDir },
       coreOptionsFor(ctx, {
         onEvent: (event) => {
@@ -371,11 +373,14 @@ async function serve(ctx: Context, args: Args): Promise<null> {
           if (event.type === "sweep_failed") ctx.io.stderr(`${new Date().toLocaleTimeString()} scan failed: ${event.message}`);
         },
       }),
+      { waitMs: ctx.lockWaitMs ?? LOCK_WAIT_MS },
     );
   } catch (error) {
-    if (/another Tripup core is running/.test((error as Error).message)) throw new CliError("conflict", (error as Error).message);
+    if (error instanceof CoreLockedError) throw new CliError("conflict", error.message);
     throw error;
   }
+  if (acquired.kind === "attached") throw conflict(acquired.info.pid, acquired.info.port);
+  const core: Core = acquired.core;
   const { token: _token, ...info } = core.info;
   if (args.json) ctx.io.stdout(JSON.stringify({ schemaVersion: 1, ok: true, data: { ...info, url: core.url } }, null, 2));
   else ctx.io.stdout(`Tripup core ${info.version} serving ${core.url} (pid ${info.pid}) for ${tildify(info.dataDir)}. Scanning; Ctrl-C stops.`);

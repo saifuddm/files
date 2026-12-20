@@ -13,6 +13,8 @@ export interface Context {
   io: Io;
   /** Options for a core this process starts (the bundle's worker file; test providers). */
   coreOptions: Partial<CoreOptions>;
+  /** How long to wait for another command's in-process core (default LOCK_WAIT_MS); tests shorten it. */
+  lockWaitMs?: number;
 }
 
 export interface Io {
