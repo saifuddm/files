@@ -369,7 +369,7 @@ async function sampleFixPrompt(client: ApiClient, scope: string, key: string | u
     if (!first) throw new CliError("not_found", `no fixable trip-up in ${scope} to preview a fix prompt with`);
     tripup = await client.tripup(first.key);
   }
-  if (!tripup.applicable) throw new CliError("conflict", `trip-up ${shortKey(tripup.key)} has nothing to fix${tripup.manualOnlyMembers.length > 0 ? ": every skill in it is manual-only" : ""}`);
+  if (!tripup.applicable) throw new CliError("conflict", `trip-up ${shortKey(tripup.key)} has nothing to fix${tripup.noFixReason === "manual_only" ? ": every skill in it is manual-only" : ""}`);
   if (member !== undefined || !tripup.fixPerMember) return client.fixPrompt(tripup.key, undefined, member);
   // Manual-only members have no fix: never the default.
   for (const candidate of fixableMembers(tripup)) {

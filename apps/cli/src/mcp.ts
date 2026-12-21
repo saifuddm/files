@@ -58,7 +58,7 @@ export function createMcpServer(ctx: Context): McpServer {
     {
       title: "List trip-ups",
       description:
-        "List trip-ups, most affected sessions first. A trip-up groups findings of one detector about one subject in one scope: read_past_end (agents read past the end of a document), missing_file (a skill points at a file that does not exist), reread_loop (the same range read 3+ times in a row), unused_skill (installed but never used), repeated_correction (the user corrected agents with the same rule in 2+ sessions). Each has a `key` for get_tripup and propose_fix, session and finding counts, first and last seen, agents, and whether a fix can be applied.",
+        "List trip-ups, most affected sessions first. A trip-up groups findings of one detector about one subject in one scope: read_past_end (agents read past the end of a document), missing_file (a skill points at a file that does not exist), reread_loop (the same range read 3+ times in a row), unused_skill (installed but never used), repeated_correction (the user corrected agents with the same rule in 2+ sessions). Each has a `key` for get_tripup and propose_fix, session and finding counts, first and last seen, agents, whether a fix can be applied (`applicable`), and if not, why (`noFixReason`: read_only for plugin, synced, or read-only documents; manual_only for a roll-up of skills that are all manual-only).",
       inputSchema: { scope, detector: DetectorName.optional().describe("Only this detector."), limit: limit(50) },
       annotations: READ,
     },

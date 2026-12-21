@@ -295,7 +295,16 @@ describe("fixes through the API", () => {
 
       insert("manual", [manual]);
       const allManual = await client.tripup("manual");
-      expect(allManual).toMatchObject({ applicable: false, fixPerMember: false, manualOnlyMembers: [manualDoc.skill_dir] });
+      expect(allManual).toMatchObject({ applicable: false, noFixReason: "manual_only", fixPerMember: false, manualOnlyMembers: [manualDoc.skill_dir] });
+      // A plugin roll-up has no fix for a different reason: its skills are read-only.
+      core.db
+        .prepare(
+          `INSERT INTO findings (session_id, detector, detector_version, tripup_key, scope_project_id, subject, title, document_id, applicable, event_ids, first_ts, last_ts, data)
+           VALUES (NULL, 'unused_skill', 3, 'plugin', NULL, 'plugin:claude plugin notion', 'x', NULL, 0, '[]', '2026-11-20', '2026-12-20', '{"members":["notion-search"]}')`,
+        )
+        .run();
+      const reasons = Object.fromEntries((await client.tripups()).map((t) => [t.key, t.noFixReason]));
+      expect(reasons).toMatchObject({ mixed: null, manual: "manual_only", plugin: "read_only" });
       expect(allManual.explanation).not.toContain("Agents can load these");
       const error = await rejection(client.generateFix("manual"));
       expect(error).toMatchObject({ code: "bad_request", message: expect.stringMatching(/every skill in trip-up manual is manual-only, so there is nothing to fix/) });

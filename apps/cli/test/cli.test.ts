@@ -361,7 +361,17 @@ describe("fixes from the CLI", () => {
       `INSERT INTO findings (session_id, detector, detector_version, tripup_key, scope_project_id, subject, title, document_id, applicable, event_ids, first_ts, last_ts, data)
        VALUES (NULL, 'unused_skill', 3, 'manual', NULL, 'unused-skills', 'Skill release unused in 25 sessions over 30 days (manual-only)', NULL, 0, '[]', '2026-11-20', '2026-12-20', ?)`,
     ).run(JSON.stringify({ members: skills.map((s) => s.member), skills, sessions: 25 }));
+    db.prepare(
+      `INSERT INTO findings (session_id, detector, detector_version, tripup_key, scope_project_id, subject, title, document_id, applicable, event_ids, first_ts, last_ts, data)
+       VALUES (NULL, 'unused_skill', 3, 'plugin', NULL, 'plugin:claude plugin notion', 'claude plugin notion: 1 skill unused', NULL, 0, '[]', '2026-11-20', '2026-12-20', '{"members":["notion-search"],"sessions":25}')`,
+    ).run();
     db.close();
+    // The FIX column says why there is no fix: manual-only skills vs read-only plugin skills.
+    const listed = (await t.cli("tripups", "--scope", "global")).stdout.split("\n");
+    expect(listed.find((line) => line.startsWith("manual "))).toMatch(/ manual +Skill release unused/);
+    expect(listed.find((line) => line.startsWith("plugin "))).toMatch(/ read-only +claude plugin notion/);
+    const json = ((await t.json("tripups", "--scope", "global")).body as { data: Array<{ key: string; noFixReason: string | null }> }).data;
+    expect(Object.fromEntries(json.map((x) => [x.key, x.noFixReason]))).toMatchObject({ manual: "manual_only", plugin: "read_only" });
     const shown = await t.cli("tripup", "show", "manual");
     expect(shown.stdout).toContain("Fix: none (every skill here is manual-only; agents never load them on their own)");
     expect(shown.stdout).not.toContain("Agents can load these");

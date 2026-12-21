@@ -352,6 +352,7 @@ describe("fix prompt", () => {
       lastSeen: "2026-12-01",
       agents: ["claude"],
       applicable: true,
+      noFixReason: null,
       projects: [],
       explanation: "e",
       evidence: [],

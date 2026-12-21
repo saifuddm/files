@@ -44,6 +44,9 @@ export function scopesText(scopes: ScopeSummary[]): string {
   );
 }
 
+/** The FIX column for a trip-up with no fix: why not. */
+const NO_FIX = { read_only: "read-only", manual_only: "manual" } as const;
+
 export function tripupsText(tripups: Tripup[], labels: Labels): string {
   if (tripups.length === 0) return "No trip-ups.";
   return table(
@@ -55,7 +58,7 @@ export function tripupsText(tripups: Tripup[], labels: Labels): string {
       t.sessions,
       ago(t.lastSeen),
       t.agents.join(",") || "-",
-      t.applicable,
+      t.applicable ? "yes" : NO_FIX[t.noFixReason ?? "read_only"],
       truncate(t.title, 80),
     ]),
   );
@@ -67,7 +70,7 @@ const shellWord = (word: string) => (/^[\w@%+=:,./~-]+$/.test(word) ? word : `'$
 /** How to fix a trip-up from the CLI: a roll-up of skills is fixed one member at a time. */
 function fixHint(t: TripupDetail): string {
   if (!t.applicable) {
-    return t.manualOnlyMembers.length > 0
+    return t.noFixReason === "manual_only"
       ? "Fix: none (every skill here is manual-only; agents never load them on their own)"
       : "Fix: none (read-only documents or a plugin roll-up)";
   }

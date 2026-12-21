@@ -43,6 +43,10 @@ export const ProjectCount = z.object({
 });
 export type ProjectCount = z.infer<typeof ProjectCount>;
 
+/** Why a trip-up has no fix: see Tripup.noFixReason. */
+export const NoFixReason = z.enum(["read_only", "manual_only"]);
+export type NoFixReason = z.infer<typeof NoFixReason>;
+
 /** Trip-ups group findings by (detector, scope, subject); every aggregate is computed by query. */
 export const Tripup = z.object({
   /** Stable id: a hash of detector, scope, and subject. */
@@ -58,8 +62,14 @@ export const Tripup = z.object({
   firstSeen: z.string(),
   lastSeen: z.string(),
   agents: z.array(Agent),
-  /** A fix can be generated and applied (false for read-only documents and plugin roll-ups). */
+  /** A fix can be generated and applied (false for read-only documents, plugin roll-ups, and all-manual-only roll-ups; see noFixReason). */
   applicable: z.boolean(),
+  /**
+   * Why a trip-up has no fix (null when applicable): `read_only`, its document or skills are read-only to
+   * Tripup (plugin caches, skills synced from claude.ai, Codex system skills); `manual_only`, a roll-up of
+   * the user's own skills where every skill is manual-only (`disable-model-invocation: true`).
+   */
+  noFixReason: NoFixReason.nullable(),
   /** Global trip-ups: where it happens, by project. Project trip-ups: one entry. */
   projects: z.array(ProjectCount),
 });

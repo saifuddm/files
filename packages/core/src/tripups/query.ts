@@ -64,6 +64,9 @@ export function listTripups(db: Db, scope: Scope | null, key: string | null = nu
   const projects = projectBreakdown(db, key);
   return rows.map((row) => {
     const document = row.document_id === null ? null : (documents.get(row.document_id) ?? null);
+    const applicable = row.applicable === 1 && !(document?.readOnly ?? false);
+    // A scope's own roll-up is only unfixable when every member is manual-only; anything else unfixable is read-only.
+    const ownRollup = row.detector === "unused_skill" && row.subject === UNUSED_SKILLS_SUBJECT;
     return {
       key: row.tripup_key,
       detector: row.detector,
@@ -76,7 +79,8 @@ export function listTripups(db: Db, scope: Scope | null, key: string | null = nu
       firstSeen: row.first_seen,
       lastSeen: row.last_seen,
       agents: row.agents ? (row.agents.split(",").sort() as Agent[]) : [],
-      applicable: row.applicable === 1 && !(document?.readOnly ?? false),
+      applicable,
+      noFixReason: applicable ? null : ownRollup ? "manual_only" : "read_only",
       projects: projects.get(row.tripup_key) ?? [],
     };
   });
