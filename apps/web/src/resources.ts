@@ -8,6 +8,12 @@ export const useScopes = () => useResource(["scopes"], (client) => client.scopes
 
 export const useSettings = () => useResource(["settings"], (client) => client.settings());
 
+/** How many session sources Tripup reads (Settings); null while settings load. None on: monitoring is paused. */
+export function useSourcesOn(): number | null {
+  const settings = useSettings();
+  return settings.data ? Object.values(settings.data.sources).filter(Boolean).length : null;
+}
+
 export const useTripups = (scope: string) => useResource(["tripups", scope], (client) => client.tripups(apiScope(scope)));
 
 export const useFollowups = (scope: string) => useResource(["followups", scope], (client) => client.followups(apiScope(scope)));

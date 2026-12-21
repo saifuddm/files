@@ -1,14 +1,14 @@
 import { useEffect, useMemo, useState } from "react";
 import { ChevronDown } from "lucide-react";
 import { Collapsible, RadioGroup } from "radix-ui";
-import { fixableMembers, unusedSkillGroups, type Tripup, type TripupDetail } from "@tripup/contracts";
+import { Agent, fixableMembers, unusedSkillGroups, type Tripup, type TripupDetail } from "@tripup/contracts";
 import type { Nav, Navigate } from "../App.tsx";
-import { AGENT_LABEL, agentsLabel, ALL_SCOPE, count, day, DETECTOR_LABEL, FILE_KIND_LABEL, plural, scopeTag, tildify } from "../format.ts";
+import { AGENT_LABEL, agentsLabel, ALL_SCOPE, count, day, DETECTOR_LABEL, FILE_KIND_LABEL, plural, PROVIDER_LABEL, scopeTag, tildify } from "../format.ts";
 import { useLive, useResource } from "../live.tsx";
-import { useDetectStatus, useScopes, useTripups } from "../resources.ts";
+import { useDetectStatus, useScopes, useSettings, useSourcesOn, useTripups } from "../resources.ts";
 import { scopeLabel } from "../Toolbar.tsx";
 import { sweepMascot } from "../Mascot.tsx";
-import { Detail, DetailTitle, Failed, List, ListItem, ListPane, Loading, Notice, Section } from "../ui.tsx";
+import { Detail, DetailTitle, Failed, List, ListItem, ListPane, Loading, MonitoringPaused, Notice, Section, SettingsButton } from "../ui.tsx";
 import { FixPanel } from "./FixPanel.tsx";
 
 /** Fixable trip-ups first, then by sessions, findings, and recency. */
@@ -67,7 +67,7 @@ export function TripupsScreen({ nav, navigate }: { nav: Nav; navigate: Navigate 
         ) : !list.data ? (
           <Loading what="trip-ups" />
         ) : sorted.length === 0 ? (
-          <EmptyTripups scope={scopeLabel(nav.scope, scopes.data)} />
+          <EmptyTripups scope={scopeLabel(nav.scope, scopes.data)} navigate={navigate} />
         ) : (
           <>
             <List label="Trip-ups" value={selected?.key} onValueChange={select}>
@@ -89,8 +89,59 @@ export function TripupsScreen({ nav, navigate }: { nav: Nav; navigate: Navigate 
           </>
         )}
       </ListPane>
-      {selected ? <TripupDetailPane key={selected.key} tripupKey={selected.key} nav={nav} navigate={navigate} /> : <div />}
+      {selected ? <TripupDetailPane key={selected.key} tripupKey={selected.key} nav={nav} navigate={navigate} /> : <AboutTripup navigate={navigate} />}
     </div>
+  );
+}
+
+/**
+ * The detail pane while there is no trip-up to show (the first scan, or none found): what Tripup
+ * reads, what stays on this Mac, when a provider gets anything, and how to pause.
+ */
+function AboutTripup({ navigate }: { navigate: Navigate }) {
+  const settings = useSettings();
+  const detect = useDetectStatus();
+  const sources = settings.data ? Agent.options.filter((agent) => settings.data.sources[agent]) : [];
+  const provider = settings.data?.detect.provider ?? null;
+  const p = "m-0 max-w-[64ch] text-xs text-pretty";
+  return (
+    <Detail>
+      <h2 className="m-0 text-[13px] font-medium">What Tripup reads, and what stays on this Mac</h2>
+      <Section title="Stays on this Mac">
+        <p className={p}>
+          {sources.length > 0
+            ? `Tripup reads the session history ${new Intl.ListFormat("en", { type: "conjunction" }).format(sources.map((agent) => AGENT_LABEL[agent]))} keep${sources.length === 1 ? "s" : ""} on this Mac`
+            : "Tripup reads the session history your agents keep on this Mac"}{" "}
+          and keeps what it finds in its own database here. Reading sessions and finding trip-ups sends nothing anywhere.
+        </p>
+      </Section>
+      <Section title="When a provider gets data">
+        <ul className={`${p} grid list-disc gap-1.5 pl-4`}>
+          <li>
+            <span className="text-fg">Writing a fix</span>, only when you ask for one. You see the exact prompt (the trip-up's
+            evidence and the text of the files it would change) the first time in each project, and nothing is sent until you send it.
+          </li>
+          <li>
+            <span className="text-fg">Finding corrections</span>{" "}
+            {provider === null
+              ? "is off, so none of your messages are sent."
+              : detect.data?.local
+                ? `runs ${PROVIDER_LABEL[provider]} on this Mac, so your messages stay here.`
+                : `sends ${PROVIDER_LABEL[provider]} the messages that look like corrections, only in projects where you reviewed a sample prompt first.`}
+          </li>
+        </ul>
+      </Section>
+      <Section title="Pausing">
+        <div className="grid justify-items-start gap-2">
+          <p className={`${p} text-muted-fg`}>
+            {settings.data && sources.length === 0
+              ? "Monitoring is paused: every session source is off, so Tripup reads no new sessions."
+              : "Turn off every session source in Settings and Tripup reads no new sessions."}
+          </p>
+          <SettingsButton navigate={navigate}>Session sources and providers</SettingsButton>
+        </div>
+      </Section>
+    </Detail>
   );
 }
 
@@ -101,16 +152,18 @@ function DetectWaiting({ scope, navigate }: { scope: string; navigate: Navigate 
   const here = scope.startsWith("project:") ? (waiting.includes(scope) ? 1 : 0) : scope === ALL_SCOPE ? waiting.length : 0;
   if (here === 0) return null;
   return (
-    <Notice action={<button className="btn justify-self-start" onClick={() => navigate({ screen: "settings" })}>Review in Settings</button>}>
+    <Notice action={<SettingsButton navigate={navigate}>Review in Settings</SettingsButton>}>
       Repeated corrections aren't detected {scope.startsWith("project:") ? "in this project" : `in ${plural(here, "project")}`} until you review the prompt your detect
       provider would receive.
     </Notice>
   );
 }
 
-function EmptyTripups({ scope }: { scope: string }) {
+function EmptyTripups({ scope, navigate }: { scope: string; navigate: Navigate }) {
   const { sweep } = useLive();
+  const sources = useSourcesOn();
   const state = sweepMascot(sweep);
+  if (sources === 0) return <MonitoringPaused navigate={navigate} />;
   if (state === "reading" || state === "analysing") {
     return (
       <Notice mascot={state}>
@@ -123,8 +176,9 @@ function EmptyTripups({ scope }: { scope: string }) {
       </Notice>
     );
   }
+  // Trip celebrates only a check that finished; before the first one there is nothing to celebrate.
   return (
-    <Notice mascot="happy">
+    <Notice mascot={sweep.lastDoneAt !== null ? "happy" : "idle"}>
       No trip-ups in {scope}. Tripup checks every session once it has been idle for 30 minutes, so new trip-ups show up here as your agents work.
     </Notice>
   );

@@ -3,10 +3,11 @@ import { ToggleGroup } from "radix-ui";
 import { FileKind, type Agent, type FileUsage } from "@tripup/contracts";
 import type { Nav, Navigate } from "../App.tsx";
 import { AGENT_LABEL, ago, count, FILE_KIND_LABEL, firstToLast, plural } from "../format.ts";
-import { useResource } from "../live.tsx";
-import { useScopes } from "../resources.ts";
+import { useLive, useResource } from "../live.tsx";
+import { sweepMascot } from "../Mascot.tsx";
+import { useDetectStatus, useScopes, useSettings, useSourcesOn } from "../resources.ts";
 import { scopeLabel } from "../Toolbar.tsx";
-import { Detail, DetailTitle, Failed, List, ListItem, ListPane, Loading, Notice, Section } from "../ui.tsx";
+import { Detail, DetailTitle, Failed, List, ListItem, ListPane, Loading, MonitoringPaused, Notice, Section, SettingsButton } from "../ui.tsx";
 import { AgentBar } from "./Usage.tsx";
 
 /** How long typing pauses before the path search runs. */
@@ -39,7 +40,10 @@ export function FilesScreen({ nav, navigate }: { nav: Nav; navigate: Navigate })
   }, [selected, nav.file, navigate]);
 
   if (!project) {
-    const projects = (scopes.data ?? []).filter((s) => s.scope.kind === "project");
+    if (scopes.error && !scopes.data) return <Failed error={scopes.error} retry={scopes.refetch} />;
+    if (!scopes.data) return <Loading what="projects" />;
+    const projects = scopes.data.filter((s) => s.scope.kind === "project");
+    if (projects.length === 0) return <NoProjects navigate={navigate} />;
     return (
       <div className="grid h-full content-start gap-2 p-4">
         <Notice>Files are listed per project. Pick one:</Notice>
@@ -128,13 +132,34 @@ export function FilesScreen({ nav, navigate }: { nav: Nav; navigate: Navigate })
           </>
         )}
       </ListPane>
-      {selected ? <FileView key={selected.relPath} file={selected} navigate={navigate} /> : <div />}
+      {selected ? <FileView key={selected.relPath} file={selected} scope={nav.scope} navigate={navigate} /> : <div />}
     </div>
   );
 }
 
+/** No project yet: say how one appears (a session in a git repository), whether Tripup is reading, and where sources are set. */
+function NoProjects({ navigate }: { navigate: Navigate }) {
+  const { sweep } = useLive();
+  const sources = useSourcesOn();
+  const state = sweepMascot(sweep);
+  if (sources === 0) return <MonitoringPaused navigate={navigate} />;
+  const reading = state === "reading" || state === "analysing";
+  return (
+    <Notice mascot={reading ? state : "idle"} action={<SettingsButton navigate={navigate}>Session sources</SettingsButton>}>
+      <span role="status">
+        <strong className="font-medium text-fg">No projects yet.</strong> Files are listed per project, and a project appears once Tripup reads a session an agent ran
+        inside a git repository.{" "}
+        {reading
+          ? `Reading your sessions now${sweep.total > 0 ? ` (${count(sweep.done)} of ${count(sweep.total)} files)` : ""}.`
+          : sweep.lastDoneAt
+            ? "The last check found no session in a repository; one shows up here after your agents work in one."
+            : ""}
+      </span>
+    </Notice>
+  );
+}
 
-export function FileView({ file, navigate }: { file: FileUsage; navigate: Navigate }) {
+export function FileView({ file, scope, navigate }: { file: FileUsage; scope: string; navigate: Navigate }) {
   const agents = (Object.entries(file.byAgent) as Array<[Agent, number]>).filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1]);
   return (
     <Detail>
@@ -159,7 +184,7 @@ export function FileView({ file, navigate }: { file: FileUsage; navigate: Naviga
 
       <Section title="Corrections">
         {file.blamed === 0 ? (
-          <p className="m-0 max-w-[64ch] text-xs text-pretty text-muted-fg">No correction traced a mistake back to this file.</p>
+          <NoCorrections scope={scope} navigate={navigate} />
         ) : (
           <div className="grid gap-2">
             <p className="m-0 max-w-[64ch] text-xs text-pretty">
@@ -187,5 +212,27 @@ export function FileView({ file, navigate }: { file: FileUsage; navigate: Naviga
         </div>
       </Section>
     </Detail>
+  );
+}
+
+/**
+ * Why no correction blamed this file: none did, or nothing could have, because correction detection
+ * is off or waits for its prompt to be reviewed in this project.
+ */
+function NoCorrections({ scope, navigate }: { scope: string; navigate: Navigate }) {
+  const settings = useSettings();
+  const detect = useDetectStatus();
+  const off = settings.data && settings.data.detect.provider === null;
+  const waiting = detect.data?.waiting.includes(scope) ?? false;
+  const p = "m-0 max-w-[64ch] text-xs text-pretty text-muted-fg";
+  if (!off && !waiting) return <p className={p}>No correction traced a mistake back to this file.</p>;
+  return (
+    <div className="grid justify-items-start gap-2">
+      <p className={p}>
+        <strong className="font-medium text-fg">{off ? "Correction detection is off" : "Correction detection waits for your OK in this project"},</strong> so Tripup can't
+        tell yet whether this file misled an agent.
+      </p>
+      <SettingsButton navigate={navigate}>{off ? "Set up correction detection" : "Review in Settings"}</SettingsButton>
+    </div>
   );
 }

@@ -1,6 +1,7 @@
 import { useEffect, type ReactNode } from "react";
 import { LoaderCircle } from "lucide-react";
 import { RadioGroup } from "radix-ui";
+import type { Navigate } from "./App.tsx";
 import type { Tone } from "./format.ts";
 import { Mascot, type MascotState } from "./Mascot.tsx";
 import { enterDetail, enterRows, useAnimation } from "./motion.ts";
@@ -26,8 +27,29 @@ export function Notice({ children, action, mascot }: { children: ReactNode; acti
     <div className={`grid gap-2 px-3 py-3.5 text-xs text-muted-fg ${mascot ? "justify-items-center py-8 text-center" : ""}`}>
       {mascot && <Mascot state={mascot} size={88} />}
       <div className="max-w-[52ch] text-pretty">{children}</div>
-      {action}
+      {action && <div>{action}</div>}
     </div>
+  );
+}
+
+/** A button to Settings, where session sources and providers are chosen. */
+export function SettingsButton({ navigate, children }: { navigate: Navigate; children: ReactNode }) {
+  return (
+    <button className="btn" onClick={() => navigate({ screen: "settings" })}>
+      {children}
+    </button>
+  );
+}
+
+/** Every session source is off in Settings, so Tripup reads no new sessions: nothing is being checked. */
+export function MonitoringPaused({ navigate }: { navigate: Navigate }) {
+  return (
+    <Notice mascot="idle" action={<SettingsButton navigate={navigate}>Turn on a session source</SettingsButton>}>
+      <span role="status">
+        <strong className="font-medium text-fg">Monitoring paused.</strong> Every session source is off in Settings, so Tripup reads no new sessions and finds no new
+        trip-ups.
+      </span>
+    </Notice>
   );
 }
 

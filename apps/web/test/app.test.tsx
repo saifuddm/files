@@ -5,7 +5,7 @@ import { ApiError, type TripupDetail } from "@tripup/contracts";
 import { App } from "../src/App.tsx";
 import type { CoreState, DesktopBridge } from "../src/bridge.ts";
 import { Root } from "../src/Root.tsx";
-import { documentUsage, fakeClient, followup, followupSummary, globalTripup, preview, proposal, readOnlyTripup, summary } from "./fake-client.ts";
+import { documentUsage, fakeClient, followup, followupSummary, globalTripup, preview, proposal, readOnlyTripup, scopes, summary } from "./fake-client.ts";
 
 beforeEach(() => localStorage.clear());
 afterEach(cleanup);
@@ -64,6 +64,10 @@ describe("trip-ups", () => {
     renderApp(fakeClient({ tripups: vi.fn(async () => []), status: vi.fn(async () => scanning) }));
     expect(await screen.findByText(/Reading your sessions \(120 of 2,706 files\)/)).toBeTruthy();
     expect(screen.queryByText(/No trip-ups in/)).toBeNull();
+    // The empty detail pane says what stays on this Mac, when a provider gets data, and how to pause.
+    expect(await screen.findByRole("heading", { name: "What Tripup reads, and what stays on this Mac" })).toBeTruthy();
+    expect(screen.getByText(/Finding corrections/).parentElement!.textContent).toContain("is off, so none of your messages are sent");
+    expect(screen.getByRole("button", { name: "Session sources and providers" })).toBeTruthy();
   });
 
   it("says it is looking for trip-ups once every file is read but the sweep is still detecting", async () => {
@@ -254,6 +258,17 @@ describe("trip-ups", () => {
     await userEvent.click(screen.getByRole("option", { name: "Search file paths in Backbone for “router.ts”" }));
     expect((await screen.findByRole("searchbox", { name: "Search files by path" }) as HTMLInputElement).value).toBe("router.ts");
     await waitFor(() => expect(client.files).toHaveBeenCalledWith("project:1", undefined, "router.ts"));
+  });
+
+  it("says monitoring is paused, without a celebration, when every session source is off", async () => {
+    const off = { ...(await fakeClient().settings()), sources: { claude: false, codex: false, antigravity: false } };
+    renderApp(fakeClient({ tripups: vi.fn(async () => []), settings: vi.fn(async () => off) }));
+    expect(await screen.findByText(/Every session source is off in Settings/)).toBeTruthy();
+    expect(screen.queryByText(/No trip-ups in/)).toBeNull();
+    expect(screen.queryByText(/Watching/)).toBeNull();
+    expect(document.querySelector('.mascot[data-state="happy"]')).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Monitoring paused" }));
+    expect(await screen.findByText("Write fixes")).toBeTruthy();
   });
 });
 
@@ -510,6 +525,24 @@ describe("files and file trip-ups", () => {
     await userEvent.click(await screen.findByRole("radio", { name: /docs\/setup\.md/ }));
     await userEvent.click(await screen.findByRole("button", { name: "See why and fix it" }));
     expect(await screen.findByText("Why you corrected the agent (1)")).toBeTruthy();
+  });
+
+  it("says correction detection is off instead of implying the file misled no one", async () => {
+    renderApp(fakeClient({ files: vi.fn(async () => ({ files: [file("src/db.ts", "code")], total: 1 })) }));
+    await openSection("Files");
+    await userEvent.click(await screen.findByRole("button", { name: /Backbone/ }));
+    expect(await screen.findByText(/Correction detection is off/)).toBeTruthy();
+    expect(screen.queryByText("No correction traced a mistake back to this file.")).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Set up correction detection" }));
+    expect(await screen.findByText("Find corrections in your messages")).toBeTruthy();
+  });
+
+  it("explains how the first project appears instead of an empty list to pick from", async () => {
+    renderApp(fakeClient({ scopes: vi.fn(async () => scopes.filter((s) => s.scope.kind !== "project")) }));
+    await openSection("Files");
+    expect(await screen.findByText(/a project appears once Tripup reads a session an agent ran inside a git repository/)).toBeTruthy();
+    expect(screen.queryByText(/Pick one/)).toBeNull();
+    expect(screen.getByText("Watching 3 agents · no projects yet")).toBeTruthy();
   });
 
   it("returns to the selected file, scrolled into view, after visiting another screen", async () => {

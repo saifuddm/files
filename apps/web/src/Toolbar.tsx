@@ -4,7 +4,7 @@ import type { ScopeSummary } from "@tripup/contracts";
 import type { Nav, Navigate } from "./App.tsx";
 import { ago, ALL_SCOPE, count, plural, PROVIDER_LABEL } from "./format.ts";
 import { useLive } from "./live.tsx";
-import { useModels, useProviders, useScopes, useSettings } from "./resources.ts";
+import { useModels, useProviders, useScopes, useSettings, useSourcesOn } from "./resources.ts";
 import { Mascot, sweepMascot } from "./Mascot.tsx";
 import { Dot } from "./ui.tsx";
 
@@ -68,17 +68,28 @@ export function Toolbar({ nav, navigate, desktop, onOpenCommands }: { nav: Nav; 
         </span>
         <kbd className="font-sans text-[11px]">⌘K</kbd>
       </button>
-      <ScanStatus projects={projects.length} scope={nav.scope === ALL_SCOPE ? null : scopeLabel(nav.scope, scopes.data)} />
+      <ScanStatus projects={scopes.data ? projects.length : null} scope={nav.scope === ALL_SCOPE ? null : scopeLabel(nav.scope, scopes.data)} navigate={navigate} />
       <FixModelButton onClick={() => navigate({ screen: "settings" })} />
     </header>
   );
 }
 
-function ScanStatus({ projects, scope }: { projects: number; scope: string | null }) {
+/**
+ * What Tripup is doing: reading, looking for trip-ups, failed, paused (every session source off,
+ * which links to Settings), or watching.
+ */
+function ScanStatus({ projects, scope, navigate }: { projects: number | null; scope: string | null; navigate: Navigate }) {
   const { sweep } = useLive();
-  const settings = useSettings();
-  const agents = settings.data ? Object.values(settings.data.sources).filter(Boolean).length : 0;
+  const agents = useSourcesOn();
   const state = sweepMascot(sweep);
+  if (agents === 0 && state !== "tripped") {
+    return (
+      <button className="no-drag btn btn-plain gap-1 text-[11px] text-warning" onClick={() => navigate({ screen: "settings" })} title="Every session source is off. Choose sources in Settings.">
+        <Mascot state="idle" size={30} className="-my-2" />
+        <span role="status">Monitoring paused</span>
+      </button>
+    );
+  }
   const text =
     state === "reading"
       ? sweep.total > 0
@@ -88,9 +99,13 @@ function ScanStatus({ projects, scope }: { projects: number; scope: string | nul
         ? "Looking for trip-ups…"
         : state === "tripped"
           ? "Last scan failed"
-          : scope
-            ? `Watching ${scope} · ${plural(agents, "agent")}`
-            : `Watching ${plural(agents, "agent")} in ${plural(projects, "project")}`;
+          : agents === null || projects === null
+            ? ""
+            : scope
+              ? `Watching ${scope} · ${plural(agents, "agent")}`
+              : projects === 0
+                ? `Watching ${plural(agents, "agent")} · no projects yet`
+                : `Watching ${plural(agents, "agent")} in ${plural(projects, "project")}`;
   return (
     <span
       className="flex items-center gap-1 text-[11px] text-muted-fg tabular-nums"
@@ -111,8 +126,11 @@ function FixModelButton({ onClick }: { onClick: () => void }) {
   const status = providers.data?.find((p) => p.id === provider);
   const model = settings.data?.fix.model ?? models.data?.find((m) => m.isDefault)?.id ?? "default model";
   const ready = status ? status.installed && status.signedIn : undefined;
+  const detect = settings.data?.detect.provider;
+  // The dot is about fixes only: say what finds corrections, which is set separately.
+  const title = settings.data ? `The dot shows whether the fix provider is ready. Finding corrections: ${detect ? PROVIDER_LABEL[detect] : "off"}.` : undefined;
   return (
-    <button className="no-drag btn" onClick={onClick} aria-label="Fix provider and model">
+    <button className="no-drag btn" onClick={onClick} aria-label="Fix provider and model" title={title}>
       <Dot tone={ready === undefined ? "neutral" : ready ? "success" : "warning"} />
       {settings.data ? (provider ? `Fixes: ${PROVIDER_LABEL[provider]} · ${model}` : "Fixes: no provider") : "Fixes: …"}
     </button>
