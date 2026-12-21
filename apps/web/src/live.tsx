@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
-import { QueryClient, QueryClientProvider, skipToken, useQuery, type QueryKey, type UseQueryOptions } from "@tanstack/react-query";
+import { keepPreviousData, QueryClient, QueryClientProvider, skipToken, useQuery, type QueryKey, type UseQueryOptions } from "@tanstack/react-query";
 import type { ApiClient, CoreEvent } from "@tripup/contracts";
 
 /**
@@ -118,17 +118,19 @@ export function useLive(): Live {
  * Loads `load(client)` with TanStack Query under `key`. A new key starts empty (a different thing is
  * loading); a refresh keeps showing the old data until the new data arrives. `key: null` loads nothing.
  * `live: false` keeps a query out of refreshes: provider status runs the CLIs, so it loads once.
+ * `keepPrevious`: a new key keeps showing the last key's data until its own arrives (a search being typed).
  */
 export function useResource<T>(
   key: QueryKey | null,
   load: (client: ApiClient) => Promise<T>,
-  options: { live?: boolean; refetchInterval?: UseQueryOptions<T>["refetchInterval"] } = {},
+  options: { live?: boolean; keepPrevious?: boolean; refetchInterval?: UseQueryOptions<T>["refetchInterval"] } = {},
 ) {
   const { client } = useLive();
   return useQuery({
     queryKey: key ?? ["none"],
     queryFn: key === null ? skipToken : () => load(client),
     meta: { live: options.live !== false },
+    placeholderData: options.keepPrevious ? keepPreviousData : undefined,
     refetchInterval: options.refetchInterval,
   });
 }

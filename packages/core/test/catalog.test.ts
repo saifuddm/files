@@ -242,7 +242,7 @@ describe("usage counts", () => {
     await sweeper.sweep();
     const projectId = all<{ id: number }>("SELECT id FROM projects")[0]!.id;
     const doc = documentUsage(db, { kind: "project", projectId }).find((d) => d.document.relPath === ".agents/skills/demo/SKILL.md")!;
-    const file = fileUsage(db, projectId).find((f) => f.relPath === ".agents/skills/demo/SKILL.md")!;
+    const file = fileUsage(db, projectId).files.find((f) => f.relPath === ".agents/skills/demo/SKILL.md")!;
     expect([doc.touches, doc.reads, doc.sessions, doc.readMapping.mapped + doc.readMapping.changedSince + doc.readMapping.rangeUnknown]).toEqual([3, 2, 2, 2]);
     expect([file.touches, file.reads, file.sessions]).toEqual([2, 2, 2]);
   });

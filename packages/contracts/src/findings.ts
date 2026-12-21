@@ -249,3 +249,11 @@ export const FileUsage = z.object({
   tripupKey: z.string().nullable(),
 });
 export type FileUsage = z.infer<typeof FileUsage>;
+
+/** Files: the most blamed, then most touched files that match, and how many match in all. */
+export const FileList = z.object({
+  files: z.array(FileUsage),
+  /** Every matching file, listed or not. */
+  total: z.number().int(),
+});
+export type FileList = z.infer<typeof FileList>;

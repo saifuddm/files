@@ -25,9 +25,12 @@ const cappedStagger =
   (_, index = 0) =>
     Math.min(index, cap) * step;
 
+/** Rows a list pane can show at once: rows below them are not seen arriving, so they don't animate. */
+const ROWS_ON_SCREEN = 40;
+
 /** Rows of a list slide in one after another. */
 export const enterRows = (root: Element) =>
-  animate(root.children, { opacity: { from: 0 }, x: { from: -8 }, duration: 320, delay: cappedStagger(22), ease: "outCubic" });
+  animate([...root.children].slice(0, ROWS_ON_SCREEN), { opacity: { from: 0 }, x: { from: -8 }, duration: 320, delay: cappedStagger(22), ease: "outCubic" });
 
 /**
  * A detail pane rises in by section; bars marked `data-grow` grow from their start and marks

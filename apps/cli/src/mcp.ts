@@ -103,8 +103,8 @@ export function createMcpServer(ctx: Context): McpServer {
       call(async (client) => {
         const resolved = await resolveScope(client, scope);
         if (!resolved?.startsWith("project:")) throw new CliError("bad_request", "file_usage needs a project scope");
-        const all = await client.files(resolved, kind);
-        return { total: all.length, files: all.slice(0, limit ?? 100) };
+        const { files, total } = await client.files(resolved, kind);
+        return { total, files: files.slice(0, limit ?? 100) };
       }),
   );
 

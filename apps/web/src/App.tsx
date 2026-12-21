@@ -22,6 +22,8 @@ export interface Nav {
   document: number | null;
   /** Files: the selected file's project-relative path. */
   file: string | null;
+  /** Files: the path search (⌘K can start one). */
+  fileQuery: string;
   /** Set by "Try a stronger fix" on a failing follow-up: generate for this trip-up from that proposal. */
   escalate: { key: string; from: number } | null;
 }
@@ -46,6 +48,7 @@ function initialNav(): Nav {
     followup: null,
     document: null,
     file: null,
+    fileQuery: "",
     escalate: null,
   };
 }
@@ -57,7 +60,7 @@ export function App({ client, desktop = false }: { client: ApiClient; desktop?: 
       setNav((current) => {
         const next = { ...current, ...patch };
         // A new scope starts each screen at its first item.
-        if (patch.scope !== undefined && patch.scope !== current.scope) Object.assign(next, { tripup: null, followup: null, document: null, file: null, escalate: null, ...patch });
+        if (patch.scope !== undefined && patch.scope !== current.scope) Object.assign(next, { tripup: null, followup: null, document: null, file: null, fileQuery: "", escalate: null, ...patch });
         return next;
       }),
     [],

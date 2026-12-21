@@ -1,6 +1,6 @@
 import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import { userEvent } from "@testing-library/user-event";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { ApiError, type TripupDetail } from "@tripup/contracts";
 import { App } from "../src/App.tsx";
 import type { CoreState, DesktopBridge } from "../src/bridge.ts";
@@ -244,6 +244,17 @@ describe("trip-ups", () => {
     expect(await screen.findByText("Write fixes")).toBeTruthy();
     expect(screen.queryByPlaceholderText(/^Search trip-ups/)).toBeNull();
   });
+
+  it("hands a ⌘K search to Files as a path search across the whole project", async () => {
+    localStorage.setItem("tripup.scope.v2", "project:1");
+    const client = renderApp(fakeClient({ files: vi.fn(async () => ({ files: [], total: 0 })) }));
+    await userEvent.keyboard("{Meta>}k{/Meta}");
+    await userEvent.type(await screen.findByPlaceholderText(/^Search trip-ups, file paths/), "router.ts");
+    expect(screen.queryByText("Nothing matches.")).toBeNull();
+    await userEvent.click(screen.getByRole("option", { name: "Search file paths in Backbone for “router.ts”" }));
+    expect((await screen.findByRole("searchbox", { name: "Search files by path" }) as HTMLInputElement).value).toBe("router.ts");
+    await waitFor(() => expect(client.files).toHaveBeenCalledWith("project:1", undefined, "router.ts"));
+  });
 });
 
 describe("follow-up", () => {
@@ -451,32 +462,47 @@ describe("files and file trip-ups", () => {
     expect(screen.queryByText("What happened")).toBeNull();
   });
 
+  const file = (relPath: string, kind: "code" | "docs", fields: { blamed?: number; tripupKey?: string | null; reads?: number } = {}) => ({
+    relPath,
+    kind,
+    touches: fields.reads ?? 3,
+    reads: fields.reads ?? 3,
+    edits: 0,
+    sessions: 2,
+    firstTouched: "2026-12-01T10:00:00.000Z",
+    lastTouched: "2026-12-18T10:00:00.000Z",
+    byAgent: { claude: fields.reads ?? 3 },
+    blamed: fields.blamed ?? 0,
+    tripupKey: fields.tripupKey ?? null,
+  });
+
   it("asks for a project, then lists its files, blamed first, filters by kind, and opens a file's trip-up", async () => {
-    const file = (relPath: string, kind: "code" | "docs", fields: { blamed?: number; tripupKey?: string | null; reads?: number } = {}) => ({
-      relPath,
-      kind,
-      touches: fields.reads ?? 3,
-      reads: fields.reads ?? 3,
-      edits: 0,
-      sessions: 2,
-      lastTouched: "2026-12-18T10:00:00.000Z",
-      byAgent: { claude: fields.reads ?? 3 },
-      blamed: fields.blamed ?? 0,
-      tripupKey: fields.tripupKey ?? null,
+    // The core lists the first files and counts the rest; a path search reaches all of them.
+    const files = vi.fn(async (_scope: string, kind?: string, q?: string) => {
+      const listed = [file("docs/setup.md", "docs", { blamed: 2, tripupKey: "m1" }), file("src/db.ts", "code", { reads: 40 })].filter(
+        (f) => (!kind || f.kind === kind) && (!q || f.relPath.includes(q)),
+      );
+      return { files: listed, total: q ? listed.length : listed.length + 1200 };
     });
-    const files = vi.fn(async (_scope: string, kind?: string) =>
-      [file("docs/setup.md", "docs", { blamed: 2, tripupKey: "m1" }), file("src/db.ts", "code", { reads: 40 })].filter((f) => !kind || f.kind === kind),
-    );
-    const client = renderApp(fakeClient({ files, tripups: vi.fn(async () => [summary(misled)]), tripup: vi.fn(async () => misled) }));
+    const detectOn = { ...(await fakeClient().settings()), detect: { provider: "ollama" as const, model: null } };
+    const client = renderApp(fakeClient({ files, settings: vi.fn(async () => detectOn), tripups: vi.fn(async () => [summary(misled)]), tripup: vi.fn(async () => misled) }));
     await openSection("Files");
     await userEvent.click(await screen.findByRole("button", { name: /Backbone/ }));
     const options = await rows("Files");
     expect(options.map((o) => o.textContent)).toEqual([expect.stringContaining("docs/setup.md2 corrections"), expect.stringContaining("src/db.ts")]);
-    expect(client.files).toHaveBeenCalledWith("project:1", undefined);
+    expect(client.files).toHaveBeenCalledWith("project:1", undefined, undefined);
+    expect(screen.getByText("Showing 2 of 1,202 files, most touched first")).toBeTruthy();
+    expect(screen.getByText("1,200 less touched files are not listed. Search by path to find them.")).toBeTruthy();
     expect((await screen.findByRole("heading", { level: 2 })).textContent).toBe("docs/setup.md");
 
+    await userEvent.type(screen.getByRole("searchbox", { name: "Search files by path" }), "db");
+    await waitFor(() => expect(client.files).toHaveBeenCalledWith("project:1", undefined, "db"));
+    await waitFor(async () => expect((await rows("Files")).map((o) => o.textContent)).toEqual([expect.stringContaining("src/db.ts")]));
+    expect(screen.getByText("1 file")).toBeTruthy();
+    await userEvent.clear(screen.getByRole("searchbox", { name: "Search files by path" }));
+
     await userEvent.click(screen.getByRole("radio", { name: "Code" }));
-    await waitFor(() => expect(client.files).toHaveBeenCalledWith("project:1", "code"));
+    await waitFor(() => expect(client.files).toHaveBeenCalledWith("project:1", "code", undefined));
     await waitFor(async () => expect((await rows("Files")).map((o) => o.textContent)).toEqual([expect.stringContaining("src/db.ts")]));
     expect(await screen.findByText("No correction traced a mistake back to this file.")).toBeTruthy();
 
@@ -484,6 +510,26 @@ describe("files and file trip-ups", () => {
     await userEvent.click(await screen.findByRole("radio", { name: /docs\/setup\.md/ }));
     await userEvent.click(await screen.findByRole("button", { name: "See why and fix it" }));
     expect(await screen.findByText("Why you corrected the agent (1)")).toBeTruthy();
+  });
+
+  it("returns to the selected file, scrolled into view, after visiting another screen", async () => {
+    // jsdom has no layout, so record what the list asks to scroll to.
+    const scrolled: string[] = [];
+    Element.prototype.scrollIntoView = function (this: Element) {
+      scrolled.push(this.textContent ?? "");
+    };
+    onTestFinished(() => {
+      delete (Element.prototype as Partial<Element>).scrollIntoView;
+    });
+    const many = Array.from({ length: 60 }, (_, i) => file(`src/f${String(i).padStart(2, "0")}.ts`, "code"));
+    renderApp(fakeClient({ files: vi.fn(async () => ({ files: many, total: many.length })) }));
+    await openSection("Files");
+    await userEvent.click(await screen.findByRole("button", { name: /Backbone/ }));
+    await userEvent.click(await screen.findByRole("radio", { name: /src\/f59\.ts/ }));
+    await openSection("Settings");
+    await openSection("Files");
+    expect((await screen.findByRole("radio", { name: /src\/f59\.ts/ })).getAttribute("aria-checked")).toBe("true");
+    await waitFor(() => expect(scrolled.at(-1)).toContain("src/f59.ts"));
   });
 });
 

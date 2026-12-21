@@ -118,7 +118,7 @@ export async function startCore(paths: CorePaths, options: CoreOptions = {}): Pr
       files: ({ query }) => {
         const scope = scopeParam(query.scope);
         if (scope?.kind !== "project") throw new CoreError("bad_request", "files needs a project scope: project:<id>");
-        return fileUsage(db, scope.projectId, (query.kind as FileKind | undefined) ?? null);
+        return fileUsage(db, scope.projectId, (query.kind as FileKind | undefined) ?? null, query.q ?? "");
       },
       fixPrompt: ({ params, query }) => fixes.fixPromptPreview(params.key!, query.escalateFrom ? Number(query.escalateFrom) : null, query.member ?? null),
       detectPrompt: ({ query }) => fixes.detectPromptPreview(query.scope ?? ""),

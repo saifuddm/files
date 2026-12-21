@@ -1,4 +1,4 @@
-import { documentLabel, fixableMembers, scopeKey, unusedSkillGroups, type CoreStatus, type DocumentUsage, type FileUsage, type FixProposal, type Followup, type FollowupDetail, type ScopeSummary, type SweepStats, type Tripup, type TripupDetail } from "@tripup/contracts";
+import { documentLabel, fixableMembers, scopeKey, unusedSkillGroups, type CoreStatus, type DocumentUsage, type FileList, type FixProposal, type Followup, type FollowupDetail, type ScopeSummary, type SweepStats, type Tripup, type TripupDetail } from "@tripup/contracts";
 import { ago, shortKey, table, tildify, truncate } from "./format.ts";
 
 /** Human output for each kind of API data. `--json` prints the data itself. */
@@ -139,9 +139,9 @@ export function usageText(usage: DocumentUsage[], labels: Labels): string {
   );
 }
 
-export function filesText(files: FileUsage[]): string {
+export function filesText({ files, total }: FileList): string {
   if (files.length === 0) return "No files: agents have not read or edited files in this project yet.";
-  return table(
+  const listed = table(
     ["BLAMED", "TOUCHES", "READS", "EDITS", "SESSIONS", "LAST", "BY AGENT", "KIND", "FILE"],
     files.map((f) => [
       f.blamed || "-",
@@ -155,6 +155,7 @@ export function filesText(files: FileUsage[]): string {
       f.tripupKey ? `${f.relPath}  (trip-up ${shortKey(f.tripupKey)})` : f.relPath,
     ]),
   );
+  return total > files.length ? `${listed}\nShowing the ${files.length} most touched of ${total} files.` : listed;
 }
 
 export function fixText(fix: FixProposal): string {

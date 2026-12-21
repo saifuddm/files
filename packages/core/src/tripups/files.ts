@@ -1,4 +1,4 @@
-import { fileKind, type Agent, type FileKind, type FileUsage } from "@tripup/contracts";
+import { fileKind, type Agent, type FileKind, type FileList, type FileUsage } from "@tripup/contracts";
 import type { Db } from "../db/open.ts";
 
 /** At most this many files, most touched first: a large repository has more files than anyone reads in a list. */
@@ -6,9 +6,10 @@ export const MAX_FILES = 1000;
 
 /**
  * Files (docs/ARCHITECTURE.md, UI): every file agents read or edited in a project (file_touches),
- * with touches by agent, the sessions that touched it, and the corrections that blamed it.
+ * with touches by agent, the sessions that touched it, and the corrections that blamed it. `query`
+ * keeps the paths that contain it, ignoring case; `total` counts every match, listed or not.
  */
-export function fileUsage(db: Db, projectId: number, kind: FileKind | null = null): FileUsage[] {
+export function fileUsage(db: Db, projectId: number, kind: FileKind | null = null, query = ""): FileList {
   const touches = db
     .prepare(
       `SELECT ft.rel_path, s.agent, ft.kind, count(*) AS n, min(e.ts) AS first, max(e.ts) AS last
@@ -57,8 +58,10 @@ export function fileUsage(db: Db, projectId: number, kind: FileKind | null = nul
     if (row.first < file.firstTouched) file.firstTouched = row.first;
     if (row.last > file.lastTouched) file.lastTouched = row.last;
   }
-  return [...files.values()]
-    .filter((file) => kind === null || file.kind === kind)
-    .sort((a, b) => b.blamed - a.blamed || b.touches - a.touches || a.relPath.localeCompare(b.relPath))
-    .slice(0, MAX_FILES);
+  const needle = query.trim().toLowerCase();
+  const matching = [...files.values()].filter((file) => (kind === null || file.kind === kind) && (needle === "" || file.relPath.toLowerCase().includes(needle)));
+  return {
+    files: matching.sort((a, b) => b.blamed - a.blamed || b.touches - a.touches || a.relPath.localeCompare(b.relPath)).slice(0, MAX_FILES),
+    total: matching.length,
+  };
 }

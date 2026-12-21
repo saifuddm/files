@@ -131,7 +131,7 @@ describe("misled_by_file attribution", () => {
         { file: "docs/setup.md", quote: "Run npm install to set up.", why: "The setup doc says npm.", message: "wrong, pnpm install, not npm install", linesRead: null },
       ]);
       // Files counts every file read, blamed or not (locally).
-      expect(fileUsage(db, projectId).map((f) => [f.relPath, f.reads, f.blamed, f.tripupKey !== null])).toEqual([
+      expect(fileUsage(db, projectId).files.map((f) => [f.relPath, f.reads, f.blamed, f.tripupKey !== null])).toEqual([
         ["docs/setup.md", 2, 1, true],
         [".env", 1, 0, false],
         ["notes.md", 1, 0, false],

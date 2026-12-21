@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useEffect, type ReactNode } from "react";
 import { LoaderCircle } from "lucide-react";
 import { RadioGroup } from "radix-ui";
 import type { Tone } from "./format.ts";
@@ -68,9 +68,15 @@ export function ListPane({ children }: { children: ReactNode }) {
   return <div className="hair-r min-w-0 overflow-y-auto">{children}</div>;
 }
 
-/** A single-select list: Radix's radio group gives it roving focus, and arrow keys select as they move. */
+/**
+ * A single-select list: Radix's radio group gives it roving focus, and arrow keys select as they move.
+ * It opens scrolled to its selection, so coming back to a screen resumes at the selected row.
+ */
 export function List({ label, value, onValueChange, children }: { label: string; value: string | undefined; onValueChange: (value: string) => void; children: ReactNode }) {
   const ref = useAnimation<HTMLDivElement>(enterRows, []);
+  useEffect(() => {
+    ref.current?.querySelector('[data-state="checked"]')?.scrollIntoView?.({ block: "center" });
+  }, [ref]);
   return (
     <RadioGroup.Root ref={ref} aria-label={label} orientation="vertical" value={value ?? ""} onValueChange={onValueChange} className="grid">
       {children}
@@ -82,7 +88,8 @@ export function ListItem({ value, title, meta }: { value: string; title: ReactNo
   return (
     <RadioGroup.Item
       value={value}
-      className="focus-ring hair-b grid w-full min-w-0 gap-[3px] px-3 py-2.5 text-left hover:bg-muted data-[state=checked]:bg-selected"
+      // Rows off screen skip layout and paint until scrolled to: a list can have a thousand.
+      className="focus-ring hair-b grid w-full min-w-0 gap-[3px] px-3 py-2.5 text-left [contain-intrinsic-size:auto_52px] [content-visibility:auto] hover:bg-muted data-[state=checked]:bg-selected"
     >
       <span className="text-xs text-pretty">{title}</span>
       <span className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-fg">{meta}</span>
