@@ -54,6 +54,7 @@ interface ProposalRow {
   tripup_key: string;
   detector: FixProposal["detector"];
   scope_project_id: number | null;
+  subject: string;
   status: FixStatus;
   error: string | null;
   provider: FixProposal["provider"];
@@ -85,6 +86,10 @@ const PROPOSAL_SELECT = `SELECT p.*,
   (SELECT a.applied_at FROM applies a WHERE a.proposal_id = p.id ORDER BY a.id DESC LIMIT 1) AS applied_at,
   (SELECT a.reverted_at FROM applies a WHERE a.proposal_id = p.id ORDER BY a.id DESC LIMIT 1) AS reverted_at
   FROM fix_proposals p`;
+
+/** A misled_by_file proposal's own blamed file, the one repository file it may change. */
+const blamedRelOf = (row: { detector: string; scope_project_id: number | null; subject: string }) =>
+  row.detector === "misled_by_file" && row.scope_project_id !== null ? row.subject : null;
 
 const scopeOfRow = (projectId: number | null): Scope => (projectId === null ? { kind: "global" } : { kind: "project", projectId });
 
@@ -203,19 +208,20 @@ export class FixService {
       ) as { id: number };
     this.emitUpdate(id);
     const controller = new AbortController();
-    const run = this.runGeneration(id, tripup.scope, prompt, choice, controller.signal).finally(() => this.running.delete(run));
+    const blamedRel = tripup.detector === "misled_by_file" && tripup.scope.kind === "project" ? tripup.subject : null;
+    const run = this.runGeneration(id, tripup.scope, blamedRel, prompt, choice, controller.signal).finally(() => this.running.delete(run));
     this.running.set(run, controller);
     return this.get(id);
   }
 
-  private async runGeneration(id: number, scope: Scope, prompt: string, choice: ResolvedChoice, signal: AbortSignal) {
+  private async runGeneration(id: number, scope: Scope, blamedRel: string | null, prompt: string, choice: ResolvedChoice, signal: AbortSignal) {
     let raw: string | null = null;
     try {
       const effort = (await this.options.settings.get()).effort;
       const reply = await generateJson(choice.provider, { prompt, schema: FixProviderOutput, model: choice.model, effort, role: "fix", signal });
       raw = reply.raw;
       const output = FixProposalOutput.parse(normalizeProviderOutput(reply.value));
-      const planned = isApplicableKind(output.kind) ? planChanges(this.db, scope, output) : describeTextOnly(output);
+      const planned = isApplicableKind(output.kind) ? planChanges(this.db, scope, output, blamedRel) : describeTextOnly(output);
       this.db
         .prepare(
           `UPDATE fix_proposals SET status = 'ready', error = NULL, kind = ?, summary = ?, rationale = ?, changes = ?, base_hashes = ?, diffs = ?, raw_output = NULL, updated_at = ? WHERE id = ?`,
@@ -242,7 +248,7 @@ export class FixService {
     const base = JSON.parse(row.base_hashes!) as Record<string, string | null>;
     let planned: PlannedChange[];
     try {
-      planned = planChanges(this.db, scopeOfRow(row.scope_project_id), output);
+      planned = planChanges(this.db, scopeOfRow(row.scope_project_id), output, blamedRelOf(row));
       checkAgainstBase(planned, base);
     } catch (error) {
       throw asConflict(error);

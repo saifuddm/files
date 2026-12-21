@@ -101,10 +101,11 @@ function collect(base: string, instructionFiles: string[], skillRoots: Root[], r
     }
   }
   // Last, so a blamed AGENTS.md or skill file keeps its own kind. A symlink out of the project is never a project document.
+  // The resolved file is what gets read: its own path in the project, not the alias, must be blamable.
   for (const file of repoFiles) {
     const real = realpathOrNull(file);
     const rel = real ? relative(realBase, real) : "..";
-    if (rel !== "" && !rel.startsWith("..") && !isAbsolute(rel)) add(file, "repo_file", null, false);
+    if (rel !== "" && !rel.startsWith("..") && !isAbsolute(rel) && isBlamablePath(rel)) add(file, "repo_file", null, false);
   }
   return out;
 }

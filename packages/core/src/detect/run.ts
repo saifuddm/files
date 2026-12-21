@@ -18,7 +18,7 @@ import {
   type StoredCorrection,
 } from "./corrections.ts";
 import { TrackedFiles } from "./blamable.ts";
-import { fileOfEvent, loadedFiles, placeOfRow, placeOfSession, snippetReader } from "./session-files.ts";
+import { fileOfEvent, loadedFiles, placeOfRow, placeOfSession, projectFiles, snippetReader } from "./session-files.ts";
 import { DETECTOR_VERSIONS, detectSession, SESSION_DETECTORS, tripupKey, type DetectEnv, type DetectEvent, type FindingDraft } from "./detectors.ts";
 import { UNUSED_SKILL_WINDOW_DAYS, unusedSkillFindings } from "./unused-skill.ts";
 import { isAcknowledged } from "../acks.ts";
@@ -186,7 +186,8 @@ export class Detection {
       if (signal?.aborted || stats.sessionsClassified + stats.classificationsFailed >= this.classifyPerPass) break;
       if (!mayClassify(session.project_id)) continue;
       const place = placeOfSession(this.db, session.id);
-      const candidates = correctionCandidates(this.loadEvents(session.id), fileOfEvent(index, place, tracked), loadedFiles(index, place, place.agent));
+      const files = projectFiles(index, place, tracked);
+      const candidates = correctionCandidates(this.loadEvents(session.id), fileOfEvent(index, place, files), loadedFiles(index, place, place.agent, files));
       const now = () => new Date(this.now()).toISOString();
       if (candidates.length === 0) {
         transaction(this.db, () => {
@@ -197,7 +198,7 @@ export class Detection {
         continue;
       }
       try {
-        const request = classifyRequest(candidates, snippetReader(index, place));
+        const request = classifyRequest(candidates, snippetReader(index, place, files));
         const { value, raw } = await generateJson(choice.provider, {
           prompt: request.prompt,
           schema: ClassifyOutput,
@@ -214,7 +215,15 @@ export class Detection {
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           );
           for (const c of corrections) {
-            const lines = c.source?.loaded ? "loaded" : c.source && c.source.startLine !== null ? `${c.source.startLine}-${c.source.endLine ?? "end"}` : null;
+            const lines = !c.source
+              ? null
+              : c.source.loaded
+                ? "loaded"
+                : c.source.fromEnd !== null
+                  ? `last ${c.source.fromEnd}`
+                  : c.source.startLine !== null
+                    ? `${c.source.startLine}-${c.source.endLine ?? "end"}`
+                    : null;
             insert.run(session.id, c.messageKey, c.rule, c.tool, c.pattern, c.source?.relPath ?? null, c.source?.documentId ?? null, c.why, lines, c.quote);
           }
           markDetected.run(session.id, "repeated_correction", version, session.last_event_at, now(), null, raw.slice(0, 20_000));
@@ -405,8 +414,9 @@ export function detectPromptSample(db: Db, projectId: number, now = Date.now()):
   for (const pendingOnly of [true, false]) {
     for (const session of classificationSessions(db, { now, pendingOnly, projectId })) {
       const place = placeOfSession(db, session.id);
-      const candidates = correctionCandidates(loadSessionEvents(db, session.id), fileOfEvent(index, place, tracked), loadedFiles(index, place, place.agent));
-      if (candidates.length > 0) return classifyPrompt(candidates, snippetReader(index, place));
+      const files = projectFiles(index, place, tracked);
+      const candidates = correctionCandidates(loadSessionEvents(db, session.id), fileOfEvent(index, place, files), loadedFiles(index, place, place.agent, files));
+      if (candidates.length > 0) return classifyPrompt(candidates, snippetReader(index, place, files));
     }
   }
   return null;

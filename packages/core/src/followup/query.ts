@@ -87,7 +87,8 @@ function eligibleSql(detector: DetectorName): string {
       // the file was blamed; a global document by its touches), and could have been corrected: it has
       // no typed user message, or its corrections were classified with the current classifier.
       return `((CASE WHEN :project IS NULL
-                THEN EXISTS (SELECT 1 FROM document_touches t JOIN events e ON e.id = t.event_id WHERE t.session_id = s.id AND t.document_id = :doc AND e.kind = 'read')
+                THEN EXISTS (SELECT 1 FROM document_touches t JOIN events e ON e.id = t.event_id WHERE t.session_id = s.id AND t.document_id = :doc AND e.kind = 'read'
+                             AND t.direct = 1 AND (e.result_evidence IS NULL OR e.result_evidence NOT IN ('missing', 'error')))
                 ELSE EXISTS (SELECT 1 FROM file_touches ft WHERE ft.session_id = s.id AND ft.project_id = :project AND ft.rel_path = :subject AND ft.kind = 'read') END)
               AND (NOT EXISTS (SELECT 1 FROM events um WHERE um.session_id = s.id AND um.kind = 'user_message')
                    OR EXISTS (SELECT 1 FROM session_detections d WHERE d.session_id = s.id AND d.detector = 'repeated_correction'

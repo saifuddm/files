@@ -1,7 +1,8 @@
-import { basename, join } from "node:path";
+import { basename, isAbsolute, join, relative } from "node:path";
 import { FIX_LADDER, type FixKind, type TripupDetail } from "@tripup/contracts";
 import type { Db } from "../db/open.ts";
-import { readTextOrNull } from "../fs.ts";
+import { readTextOrNull, realpathOrNull } from "../fs.ts";
+import { isShareableGlobalPath, resolveProjectFile, sharedTrackedFiles } from "../detect/blamable.ts";
 import { missingLinks } from "../tripups/missing-links.ts";
 
 /**
@@ -46,7 +47,7 @@ export function promptContext(db: Db, tripup: TripupDetail): PromptContext {
   // A blamed project file the catalog does not know yet (it joins on the sweep after a fix is generated).
   if (tripup.detector === "misled_by_file" && !tripup.document && tripup.applicable && tripup.scope.kind === "project") {
     const project = db.prepare("SELECT root FROM projects WHERE id = ?").get(tripup.scope.projectId) as { root: string } | undefined;
-    if (project) add(join(project.root, tripup.subject));
+    if (project) add(resolveProjectFile(tripup.subject, [project.root], sharedTrackedFiles));
   }
   if (tripup.document && !tripup.document.readOnly) {
     add(tripup.document.path);
@@ -71,7 +72,9 @@ export function promptContext(db: Db, tripup: TripupDetail): PromptContext {
 
   const out: PromptDocument[] = [];
   let total = 0;
+  const shareable = shareablePaths(db);
   for (const path of paths) {
+    if (!shareable(path)) continue;
     const content = readTextOrNull(path);
     if (content === null || total + Math.min(content.length, MAX_DOCUMENT_CHARS) > MAX_TOTAL_CHARS) continue;
     const trimmed = content.length > MAX_DOCUMENT_CHARS ? `${content.slice(0, MAX_DOCUMENT_CHARS)}\n[… truncated …]` : content;
@@ -81,13 +84,34 @@ export function promptContext(db: Db, tripup: TripupDetail): PromptContext {
   return { documents: out, skillFiles };
 }
 
+/**
+ * Whether a file may go into a fix prompt: a global catalog document that is not a secret or binary
+ * and is still at its own path (no symlink swapped in); any file under a project's root only when it
+ * resolves through resolveProjectFile to itself (tracked by git, blamable, inside the project). The
+ * same rule as the classifier's, for every document the prompt shows.
+ */
+export function shareablePaths(db: Db): (path: string) => boolean {
+  const projects = db.prepare("SELECT root FROM projects").all() as Array<{ root: string }>;
+  const globalDoc = db.prepare("SELECT 1 FROM documents WHERE path = ? AND scope = 'global' AND gone_at IS NULL");
+  return (path) => {
+    const real = realpathOrNull(path);
+    if (real === null || real !== path) return false;
+    for (const { root } of projects) {
+      const realRoot = realpathOrNull(root);
+      const rel = realRoot ? relative(realRoot, real) : "..";
+      if (rel !== "" && !rel.startsWith("..") && !isAbsolute(rel)) return resolveProjectFile(rel, [realRoot], sharedTrackedFiles) === real;
+    }
+    return globalDoc.get(path) !== undefined && isShareableGlobalPath(path);
+  };
+}
+
 function skillMdOf(db: Db, documentId: number): string | null {
   const row = db.prepare("SELECT skill_dir FROM documents WHERE id = ?").get(documentId) as { skill_dir: string | null } | undefined;
   return row?.skill_dir ? join(row.skill_dir, "SKILL.md") : null;
 }
 
 /** Bump when fixPrompt changes what it sends: acknowledgements cover one shape. */
-export const FIX_PROMPT_SHAPE = "fix/2";
+export const FIX_PROMPT_SHAPE = "fix/3";
 
 export function fixPrompt(tripup: TripupDetail, { documents, skillFiles }: PromptContext, previous: { kind: FixKind; summary: string | null } | null): string {
   const evidence = tripup.evidence
@@ -105,6 +129,7 @@ export function fixPrompt(tripup: TripupDetail, { documents, skillFiles }: Promp
         `${i + 1}. ${blame.ts} (${blame.agent})${blame.linesRead ? `, after reading lines ${blame.linesRead}` : ""}`,
         `   The developer wrote: ${blame.message.replaceAll("\n", " ")}`,
         `   Rule: ${blame.rule}`,
+        blame.quote ? `   The text in the file that misled the agent: ${blame.quote}` : null,
         blame.why ? `   What in the file misled the agent: ${blame.why}` : null,
       ]
         .filter(Boolean)

@@ -3,7 +3,8 @@ import { isUserOnlySkill } from "../src/catalog/markdown.ts";
 import { CatalogIndex, type IndexedDocument } from "../src/detect/catalog-index.ts";
 import { fileKind } from "@tripup/contracts";
 import { classifyRequest, clusterCorrections, correctionCandidates, correctionsFromOutput, misledByFileFindings, type BlamedCorrection, type StoredCorrection } from "../src/detect/corrections.ts";
-import { fileOfEvent, loadedFiles, selectLines } from "../src/detect/session-files.ts";
+import { isBlamablePath } from "../src/detect/blamable.ts";
+import { fileOfEvent, loadedFiles, selectLines, type ProjectFiles } from "../src/detect/session-files.ts";
 import { detectSession, type DetectEvent, type DetectSession } from "../src/detect/detectors.ts";
 import { UNUSED_SKILL_MIN_SESSIONS, unusedSkillFindings } from "../src/detect/unused-skill.ts";
 
@@ -309,11 +310,15 @@ describe("repeated_correction", () => {
 
 describe("misled_by_file", () => {
   const place = { projectId: 7, root: WORKTREE };
-  const everyFileTracked = { tracked: () => true };
-  const files = fileOfEvent(index, place, everyFileTracked);
+  // Every blamable path counts as tracked here; resolveProjectFile itself is tested on a real repository.
+  const tracked: ProjectFiles = { resolve: (rel) => (isBlamablePath(rel) ? `${REPO}/${rel}` : null), sharesGlobal: () => true };
+  const files = fileOfEvent(index, place, tracked);
   const message = (text: string, key: string) => ({ ...ev("user_message", {}, { text }), dedupeKey: key });
   const withKeys = (events: Array<DetectEvent & { dedupeKey?: string }>) => events.map((e) => ({ dedupeKey: null, ...e }));
-  const labels = (candidates: ReturnType<typeof correctionCandidates>) => candidates.map((c) => c.files.map((f) => [f.label, f.loaded ? "loaded" : f.startLine === null ? "whole" : `${f.startLine}-${f.endLine}`]));
+  const labels = (candidates: ReturnType<typeof correctionCandidates>) =>
+    candidates.map((c) =>
+      c.files.map((f) => [f.label, f.loaded ? "loaded" : f.rangeUnknown ? "unknown" : f.fromEnd !== null ? `last ${f.fromEnd}` : f.startLine === null ? "whole" : `${f.startLine}-${f.endLine}`]),
+    );
 
   it("lists loaded instructions, then files read since the last compaction, newest last; never secrets, its own edits, or files outside the project", () => {
     const candidates = correctionCandidates(
@@ -336,10 +341,12 @@ describe("misled_by_file", () => {
         message("no, we use pnpm, the doc is stale", "u2"),
         ev("compaction"),
         read(`${WORKTREE}/src/new.ts`),
+        read(`${WORKTREE}/src/tail.ts`, { startLine: null, endLine: null }, { whole: false, fromEnd: 20 }),
+        read(`${WORKTREE}/src/piped.ts`, { startLine: null, endLine: null }, { whole: false }),
         message("wrong again", "u3"),
       ]),
       files,
-      loadedFiles(index, place, "claude"),
+      loadedFiles(index, place, "claude", tracked),
     );
     expect(labels(candidates)).toEqual([
       [
@@ -356,11 +363,13 @@ describe("misled_by_file", () => {
       [
         ["AGENTS.md", "loaded"],
         ["src/new.ts", "whole"],
+        ["src/tail.ts", "last 20"],
+        ["src/piped.ts", "unknown"],
       ],
     ]);
     expect(candidates[1]!.files.find((f) => f.label.startsWith("~/"))).toMatchObject({ relPath: null, documentId: SKILL.id });
     // Files git does not track are never listed.
-    expect(correctionCandidates(withKeys([read(`${WORKTREE}/src/old.ts`), message("no", "u1")]), fileOfEvent(index, place, { tracked: () => false }))[0]!.files).toEqual([]);
+    expect(correctionCandidates(withKeys([read(`${WORKTREE}/src/old.ts`), message("no", "u1")]), fileOfEvent(index, place, { resolve: () => null, sharesGlobal: () => true }))[0]!.files).toEqual([]);
   });
 
   it("keeps a blame only with a quote from the lines shown for that file under that message", () => {
@@ -368,7 +377,7 @@ describe("misled_by_file", () => {
       withKeys([read(`${WORKTREE}/a.md`), message("no, wrong", "u1"), ev("compaction"), read(`${WORKTREE}/b.md`), message("no, wrong again", "u2")]),
       files,
     );
-    const shownLines: Record<string, string[]> = { "a.md": ["1| Run npm install first."], "b.md": ["4|   Deploy with   make ship."] };
+    const shownLines: Record<string, string[]> = { "a.md": ["1| Run npm install first."], "b.md": ["4|   Deploy with   make ship.", "9| Next line"] };
     const request = classifyRequest(candidates, (file) => shownLines[file.label] ?? null);
     expect(request.prompt).toContain("- f1: a.md (whole file)\n    1| Run npm install first.");
     const correction = (messageId: string, fileId: string | null, quote: string | null) => ({
@@ -386,6 +395,7 @@ describe("misled_by_file", () => {
           correction("m2", "f2", "Deploy with npm"), // not in the shown lines
           correction("m2", "f2", "make"), // too short to prove anything
           correction("m1", "f1", "4| Run npm install"), // a line number is not file text
+          correction("m2", "f2", "make ship. Next line"), // stitched across lines: not one shown line
         ],
       },
       candidates,
@@ -398,6 +408,7 @@ describe("misled_by_file", () => {
       [null, null, null],
       [null, null, null],
       [null, null, null],
+      [null, null, null],
     ]);
   });
 
@@ -405,7 +416,7 @@ describe("misled_by_file", () => {
     const lines = Array.from({ length: 40 }, (_, i) => `line ${i + 1}`);
     lines[29] = "Install dependencies with npm install.";
     lines[4] = "npm is fine here";
-    expect(selectLines(lines, { startLine: null, endLine: null }, "no, we use pnpm install, not npm install")).toEqual([
+    expect(selectLines(lines, { startLine: null, endLine: null, fromEnd: null }, "no, we use pnpm install, not npm install")).toEqual([
       "3| line 3",
       "4| line 4",
       "5| npm is fine here",
@@ -418,7 +429,9 @@ describe("misled_by_file", () => {
       "32| line 32",
     ]);
     // Only within the read's range.
-    expect(selectLines(lines, { startLine: 10, endLine: 12 }, "npm install")).toEqual(["10| line 10", "11| line 11", "12| line 12"]);
+    expect(selectLines(lines, { startLine: 10, endLine: 12, fromEnd: null }, "npm install")).toEqual(["10| line 10", "11| line 11", "12| line 12"]);
+    // A tail read: the last N lines, counting a final newline as the end of the last line.
+    expect(selectLines([...lines, ""], { startLine: null, endLine: null, fromEnd: 2 }, "nothing matches")).toEqual(["39| line 39", "40| line 40"]);
   });
 
   it("makes one finding per session and file, from a single correction, in the file's scope", () => {

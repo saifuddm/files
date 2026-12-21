@@ -46,9 +46,13 @@ export interface FileRef {
 }
 
 export interface CandidateFile extends FileRef {
-  /** The last read's line range, null when the whole file or unknown. */
+  /** The last read's line range; both null for the whole file, a tail read, or an unknown range. */
   startLine: number | null;
   endLine: number | null;
+  /** A tail read: the last N lines. */
+  fromEnd: number | null;
+  /** The read's range is not known (for example piped through other commands): no lines are shown. */
+  rangeUnknown: boolean;
   /** An instruction file the agent loads at session start (AGENTS.md, CLAUDE.md), not a read in the log. */
   loaded: boolean;
 }
@@ -94,7 +98,7 @@ export function correctionCandidates(
       const text = String(event.data.text ?? "");
       if (event.dedupeKey && isCorrectionCandidate(text)) {
         const files = [
-          ...loaded.filter((file) => !edited.has(file.label)).map((file) => ({ ...file, startLine: null, endLine: null, loaded: true })),
+          ...loaded.filter((file) => !edited.has(file.label)).map((file) => ({ ...file, startLine: null, endLine: null, fromEnd: null, rangeUnknown: false, loaded: true })),
           ...[...read.values()].filter((file) => !edited.has(file.label) && !loaded.some((l) => l.label === file.label)).slice(-MAX_FILES_PER_MESSAGE),
         ];
         candidates.push({ key: event.dedupeKey, text: text.slice(0, MAX_MESSAGE_CHARS), actions: recent.slice(-ACTIONS_BEFORE), files });
@@ -114,7 +118,16 @@ export function correctionCandidates(
     if (file) {
       read.delete(file.label);
       const whole = event.kind === "skill_load" || event.data.whole === true;
-      read.set(file.label, { ...file, startLine: whole ? null : event.startLine, endLine: whole ? null : event.endLine, loaded: false });
+      const fromEnd = !whole && typeof event.data.fromEnd === "number" ? event.data.fromEnd : null;
+      const startLine = whole || fromEnd !== null ? null : event.startLine;
+      read.set(file.label, {
+        ...file,
+        startLine,
+        endLine: startLine === null ? null : event.endLine,
+        fromEnd,
+        rangeUnknown: !whole && fromEnd === null && startLine === null,
+        loaded: false,
+      });
     }
   }
   return candidates.slice(-MAX_CANDIDATES_PER_SESSION);
@@ -154,13 +167,22 @@ function fileIds(candidates: CandidateMessage[]): Map<string, string> {
   return ids;
 }
 
-const rangeText = (file: CandidateFile) => (file.loaded ? "loaded at session start" : file.startLine === null ? "whole file" : `lines ${file.startLine}-${file.endLine ?? "end"}`);
+const rangeText = (file: CandidateFile) =>
+  file.loaded
+    ? "loaded at session start"
+    : file.rangeUnknown
+      ? "lines read unknown"
+      : file.fromEnd !== null
+        ? `last ${file.fromEnd} lines`
+        : file.startLine === null
+          ? "whole file"
+          : `lines ${file.startLine}-${file.endLine ?? "end"}`;
 
 /** A classification request: the prompt, and the lines shown per (message, file), which a quote must come from. */
 export interface ClassifyRequest {
   prompt: string;
-  /** `${messageIndex}:${label}` → the text shown for that file under that message (line numbers stripped). */
-  shown: Map<string, string>;
+  /** `${messageIndex}:${label}` → the lines shown for that file under that message (line numbers stripped). */
+  shown: Map<string, string[]>;
 }
 
 const stripNumber = (line: string) => line.replace(/^\s*\d+\|\s?/, "");
@@ -171,16 +193,21 @@ const stripNumber = (line: string) => line.replace(/^\s*\d+\|\s?/, "");
  */
 export function classifyRequest(candidates: CandidateMessage[], snippet: ReadSnippet = () => null): ClassifyRequest {
   const ids = fileIds(candidates);
-  const shown = new Map<string, string>();
+  const shown = new Map<string, string[]>();
   let budget = SNIPPET_TOTAL_CHARS;
   const messages = candidates
     .map((candidate, i) => {
       const fileLines = candidate.files.flatMap((file) => {
         const head = `- ${ids.get(file.label)}: ${file.label} (${rangeText(file)})`;
-        const lines = budget > 0 ? (snippet(file, candidate.text) ?? []) : [];
+        // Whole lines while they fit in what is left of the budget.
+        const lines: string[] = [];
+        for (const line of budget > 0 ? (snippet(file, candidate.text) ?? []) : []) {
+          if (line.length + 1 > budget) break;
+          budget -= line.length + 1;
+          lines.push(line);
+        }
         if (lines.length === 0) return [head];
-        budget -= lines.reduce((sum, line) => sum + line.length + 1, 0);
-        shown.set(`${i}:${file.label}`, lines.map(stripNumber).join("\n"));
+        shown.set(`${i}:${file.label}`, lines.map(stripNumber));
         return [head, ...lines.map((line) => `    ${line}`)];
       });
       return [
@@ -221,9 +248,9 @@ const MIN_QUOTE_CHARS = 8;
 /**
  * Maps the provider's message and file IDs back to message keys and files. Drops unknown messages; a
  * source counts only when its file was listed under that message and its quote (whitespace
- * normalized, at least 8 characters) occurs in the lines shown for that file there.
+ * normalized, at least 8 characters) occurs in one of the lines shown for that file there.
  */
-export function correctionsFromOutput(output: ClassifyOutput, candidates: CandidateMessage[], shown: Map<string, string> = new Map()) {
+export function correctionsFromOutput(output: ClassifyOutput, candidates: CandidateMessage[], shown: Map<string, string[]> = new Map()) {
   const ids = fileIds(candidates);
   return output.corrections.flatMap((correction) => {
     const index = Number(/^m(\d+)$/.exec(correction.messageId.trim())?.[1]) - 1;
@@ -233,8 +260,9 @@ export function correctionsFromOutput(output: ClassifyOutput, candidates: Candid
     const fileId = correction.source.fileId?.trim() ?? null;
     const file = fileId ? (candidate.files.find((f) => ids.get(f.label) === fileId) ?? null) : null;
     const quote = squash(correction.source.quote ?? "");
-    const text = file ? shown.get(`${index}:${file.label}`) : undefined;
-    const proven = file !== null && text !== undefined && quote.length >= MIN_QUOTE_CHARS && squash(text).includes(quote);
+    const lines = file ? shown.get(`${index}:${file.label}`) : undefined;
+    // From one shown line: shown windows are not contiguous, so text spanning two lines may be stitched from different places.
+    const proven = file !== null && lines !== undefined && quote.length >= MIN_QUOTE_CHARS && lines.some((line) => squash(line).includes(quote));
     const source = proven ? file : null;
     return [
       {

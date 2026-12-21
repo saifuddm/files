@@ -185,7 +185,8 @@ export class CatalogStore {
     const version = this.statements.insertVersion.get(documentId, content.hash, content.lineCount, content.byteSize, content.observedAt) as
       | { id: number }
       | undefined;
-    if (version) this.recordFixVersions(documentId, content);
+    // Every observation, not only new versions: a version first seen before an apply can hold its fix too.
+    this.recordFixVersions(documentId, content);
     if (version && content.sections) {
       for (const section of content.sections) {
         this.statements.insertSection.run(version.id, section.idx, section.level, section.title, section.startLine, section.endLine);

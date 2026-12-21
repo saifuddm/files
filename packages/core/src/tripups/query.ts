@@ -1,8 +1,8 @@
 import { fileKind, UNUSED_SKILL_GROUPS, unusedSkillGroupHeading, type Agent, type Blame, type DetectorName, type EvidenceItem, type ProjectCount, type Scope, type ScopeSummary, type Tripup, type TripupDetail, type TripupDocument } from "@tripup/contracts";
 import type { Db } from "../db/open.ts";
-import { basename, join } from "node:path";
-import { readTextOrNull, statOrNull } from "../fs.ts";
-import { isBlamablePath } from "../detect/blamable.ts";
+import { basename } from "node:path";
+import { readTextOrNull } from "../fs.ts";
+import { resolveProjectFile, sharedTrackedFiles } from "../detect/blamable.ts";
 import { missingLinks } from "./missing-links.ts";
 import { ruleTokens } from "../detect/corrections.ts";
 import { UNUSED_SKILL_WINDOW_DAYS, UNUSED_SKILLS_SUBJECT, type UnusedSkillMember } from "../detect/unused-skill.ts";
@@ -142,7 +142,8 @@ function projectFileLookup(db: Db): (projectId: number, relPath: string) => { do
     const row = find.get(projectId, relPath) as { id: number; path: string; rel_path: string; skill_name: string | null; read_only: number } | undefined;
     const document = row ? { id: row.id, path: row.path, relPath: row.rel_path, skillName: row.skill_name, readOnly: row.read_only === 1 } : null;
     const root = roots.get(projectId);
-    const exists = root !== undefined && isBlamablePath(relPath) && (statOrNull(join(root, relPath))?.isFile() ?? false);
+    // The same check as fix targets: tracked, blamable, and resolving inside the main checkout.
+    const exists = root !== undefined && resolveProjectFile(relPath, [root], sharedTrackedFiles) !== null;
     return { document, exists };
   };
 }

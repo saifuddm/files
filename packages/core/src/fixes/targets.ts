@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { isAbsolute, join, normalize, relative } from "node:path";
+import { isAbsolute, normalize, relative } from "node:path";
 import { APPLICABLE_FIX_KINDS, type FixChange, type FixProposalOutput, type FixProviderOutput, type Scope } from "@tripup/contracts";
 import type { Db } from "../db/open.ts";
-import { isBlamablePath } from "../detect/blamable.ts";
+import { resolveProjectFile, TrackedFiles } from "../detect/blamable.ts";
 import { realpathOfMaybeMissing, realpathOrNull } from "../fs.ts";
 
 /**
@@ -76,36 +76,27 @@ interface ScopeDocument {
 }
 
 /**
- * The files a fix in this scope may change: its writable catalog documents, and in a project the
- * files misled_by_file fixes were generated for (they join the catalog on the sweep after, so a fix
- * can be planned before the catalog knows them). Such a file must be blamable and resolve inside the
- * project.
+ * The files a fix in this scope may change: its writable instruction and skill documents, and, for a
+ * misled_by_file proposal, its own blamed file (`blamedRel`) and nothing another proposal blamed. The
+ * blamed file is resolved now (tracked, blamable, inside the project's main checkout) whether or not
+ * the catalog already knows it.
  */
-function scopeDocuments(db: Db, scope: Scope): ScopeDocument[] {
-  const blamed = scope.kind === "global" ? [] : blamedFiles(db, scope.projectId);
-  return [...catalogDocuments(db, scope), ...blamed];
-}
-
-function blamedFiles(db: Db, projectId: number): ScopeDocument[] {
-  const project = db.prepare("SELECT root FROM projects WHERE id = ?").get(projectId) as { root: string } | undefined;
-  const root = project ? realpathOrNull(project.root) : null;
-  if (!root) return [];
-  const subjects = db.prepare("SELECT DISTINCT subject FROM fix_proposals WHERE detector = 'misled_by_file' AND scope_project_id = ?").all(projectId) as Array<{ subject: string }>;
-  return subjects.flatMap(({ subject }) => {
-    const real = isBlamablePath(subject) ? realpathOrNull(join(root, subject)) : null;
-    return real && inside(real, root) ? [{ path: real, readOnly: false, skillDir: null }] : [];
-  });
-}
-
-function catalogDocuments(db: Db, scope: Scope): ScopeDocument[] {
+function scopeDocuments(db: Db, scope: Scope, blamedRel: string | null): ScopeDocument[] {
   const rows = db
     .prepare(
       scope.kind === "global"
-        ? "SELECT path, read_only, skill_dir FROM documents WHERE scope = 'global' AND gone_at IS NULL"
-        : "SELECT path, read_only, skill_dir FROM documents WHERE scope = 'project' AND project_id = ? AND gone_at IS NULL",
+        ? "SELECT path, kind, read_only, skill_dir FROM documents WHERE scope = 'global' AND gone_at IS NULL AND kind != 'repo_file'"
+        : "SELECT path, kind, read_only, skill_dir FROM documents WHERE scope = 'project' AND project_id = ? AND gone_at IS NULL AND kind != 'repo_file'",
     )
     .all(...(scope.kind === "global" ? [] : [scope.projectId])) as Array<{ path: string; read_only: number; skill_dir: string | null }>;
-  return rows.map((row) => ({ path: row.path, readOnly: row.read_only === 1, skillDir: row.skill_dir }));
+  const documents = rows.map((row) => ({ path: row.path, readOnly: row.read_only === 1, skillDir: row.skill_dir }));
+  if (scope.kind === "project" && blamedRel !== null) {
+    const project = db.prepare("SELECT root FROM projects WHERE id = ?").get(scope.projectId) as { root: string } | undefined;
+    // A fresh git list: a target is checked against the repository as it is now.
+    const real = project ? resolveProjectFile(blamedRel, [project.root], new TrackedFiles()) : null;
+    if (real && !documents.some((doc) => doc.path === real)) documents.push({ path: real, readOnly: false, skillDir: null });
+  }
+  return documents;
 }
 
 const inside = (child: string, parent: string) => {
@@ -135,10 +126,11 @@ export function applyEdits(path: string, before: string, edits: Array<{ oldText:
 
 /**
  * Resolves and checks every change of an applicable proposal against the current catalog and disk.
+ * `blamedRel`: a misled_by_file proposal's subject, the one repository file it may change.
  * Throws FixRejected with the first problem.
  */
-export function planChanges(db: Db, scope: Scope, output: FixProposalOutput): PlannedChange[] {
-  const documents = scopeDocuments(db, scope);
+export function planChanges(db: Db, scope: Scope, output: FixProposalOutput, blamedRel: string | null = null): PlannedChange[] {
+  const documents = scopeDocuments(db, scope, blamedRel);
   const byPath = new Map(documents.map((doc) => [doc.path, doc]));
   const skillDirs = [...new Set(documents.filter((doc) => !doc.readOnly && doc.skillDir).map((doc) => doc.skillDir!))];
   const seen = new Set<string>();

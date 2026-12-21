@@ -1,10 +1,9 @@
 import { join, sep } from "node:path";
 import type { Agent } from "@tripup/contracts";
 import type { Db } from "../db/open.ts";
-import { readTextOrNull, statOrNull } from "../fs.ts";
+import { readTextOrNull, realpathOrNull } from "../fs.ts";
 import { sessionRoot } from "../projects/resolve.ts";
-import { MAX_DOCUMENT_BYTES } from "../catalog/discover.ts";
-import { isBlamablePath, isSecretPath, TrackedFiles } from "./blamable.ts";
+import { isShareableGlobalPath, resolveProjectFile, TrackedFiles } from "./blamable.ts";
 import type { CatalogIndex, IndexedDocument, SessionPlace } from "./catalog-index.ts";
 import type { CandidateFile, FileOfEvent, FileRef, ReadSnippet } from "./corrections.ts";
 
@@ -53,23 +52,52 @@ function refOfDocument(doc: IndexedDocument): FileRef {
   return doc.scope === "global" ? { label: `~/${doc.relPath}`, relPath: null, documentId: doc.id } : { label: doc.relPath, relPath: doc.relPath, documentId: null };
 }
 
-/**
- * The file an event names, when a correction may blame it: a project file that is blamable and
- * tracked by git (at the session's root, else the main checkout), a global document that is not a
- * secret, or a loaded skill's SKILL.md.
- */
-export function fileOfEvent(index: CatalogIndex, place: SessionPlace, tracked: Pick<TrackedFiles, "tracked"> = new TrackedFiles()): FileOfEvent {
+/** Resolves a session's project files to the canonical file that may be shown (see resolveProjectFile). */
+export interface ProjectFiles {
+  resolve(relPath: string): string | null;
+  /** A global document may be shown. */
+  sharesGlobal(doc: IndexedDocument): boolean;
+}
+
+export function projectFiles(index: CatalogIndex, place: SessionPlace, tracked: Pick<TrackedFiles, "at"> = new TrackedFiles()): ProjectFiles {
   const projectRoot = place.projectId === null ? null : index.projectRoot(place.projectId);
+  const cache = new Map<string, string | null>();
+  return {
+    resolve(relPath) {
+      if (!cache.has(relPath)) cache.set(relPath, resolveProjectFile(relPath, [place.root, projectRoot], tracked));
+      return cache.get(relPath)!;
+    },
+    sharesGlobal: shareableGlobal,
+  };
+}
+
+/** A global document that may be shown: not a secret or binary, and its path is still itself (no symlink swapped in). */
+function shareableGlobal(doc: IndexedDocument): boolean {
+  return isShareableGlobalPath(doc.path) && realpathOrNull(doc.path) === doc.path;
+}
+
+/** A document as a file the agent had, when it may be shown: project documents through `files`, global ones when shareable. */
+function shownRef(doc: IndexedDocument, files: ProjectFiles): FileRef | null {
+  if (doc.scope === "global") return files.sharesGlobal(doc) ? refOfDocument(doc) : null;
+  return files.resolve(doc.relPath) ? refOfDocument(doc) : null;
+}
+
+/**
+ * The file an event names, when a correction may blame it: a project file that resolves through
+ * `files` (blamable, tracked, inside its root), a shareable global document, or a loaded skill's
+ * SKILL.md under the same rules.
+ */
+export function fileOfEvent(index: CatalogIndex, place: SessionPlace, files: ProjectFiles = projectFiles(index, place)): FileOfEvent {
   return (event) => {
     if (event.kind === "skill_load") {
       const doc = index.skillByName(String(event.data.name ?? ""), place)?.skillMd;
-      return doc && (doc.scope === "global" || doc.projectId === place.projectId) ? refOfDocument(doc) : null;
+      return doc && (doc.scope === "global" || doc.projectId === place.projectId) ? shownRef(doc, files) : null;
     }
     if (!event.path) return null;
     const rel = projectRelPath(index, event.path, place);
-    if (rel !== null) return isBlamablePath(rel) && tracked.tracked(rel, [place.root, projectRoot]) ? { label: rel, relPath: rel, documentId: null } : null;
+    if (rel !== null) return files.resolve(rel) ? { label: rel, relPath: rel, documentId: null } : null;
     const doc = index.documentFor(event.path, place);
-    return doc?.scope === "global" && !isSecretPath(doc.path) ? refOfDocument(doc) : null;
+    return doc?.scope === "global" ? shownRef(doc, files) : null;
   };
 }
 
@@ -81,13 +109,14 @@ const GLOBAL_INSTRUCTIONS: Record<Agent, string[]> = {
 };
 
 /** The instruction files the agent loaded at session start: the project's root AGENTS.md and CLAUDE.md, and its own global one. */
-export function loadedFiles(index: CatalogIndex, place: SessionPlace, agent: Agent | null): FileRef[] {
+export function loadedFiles(index: CatalogIndex, place: SessionPlace, agent: Agent | null, files: ProjectFiles = projectFiles(index, place)): FileRef[] {
   const out: FileRef[] = [];
   for (const doc of index.documents) {
     if (doc.kind !== "instructions") continue;
     const project = doc.scope === "project" && doc.projectId === place.projectId && !doc.relPath.includes(sep);
     const global = doc.scope === "global" && agent !== null && GLOBAL_INSTRUCTIONS[agent].includes(doc.relPath);
-    if (project || global) out.push(refOfDocument(doc));
+    const ref = project || global ? shownRef(doc, files) : null;
+    if (ref) out.push(ref);
   }
   return out.sort((a, b) => a.label.localeCompare(b.label));
 }
@@ -117,9 +146,11 @@ export function messageTokens(message: string): string[] {
  * the lines that share the most words with it, at most 15 lines, in file order; the first lines of the
  * range when none shares a word.
  */
-export function selectLines(lines: string[], file: Pick<CandidateFile, "startLine" | "endLine">, message: string): string[] {
-  const first = Math.max(1, file.startLine ?? 1);
-  const last = Math.min(lines.length, file.endLine ?? lines.length);
+export function selectLines(lines: string[], file: Pick<CandidateFile, "startLine" | "endLine" | "fromEnd">, message: string): string[] {
+  // A file ending in a newline splits into a last empty element, which is not a line.
+  const count = lines.length > 0 && lines.at(-1) === "" ? lines.length - 1 : lines.length;
+  const first = file.fromEnd !== null ? Math.max(1, count - file.fromEnd + 1) : Math.max(1, file.startLine ?? 1);
+  const last = Math.min(count, file.fromEnd !== null ? count : (file.endLine ?? count));
   if (last < first) return [];
   const tokens = messageTokens(message);
   const scored: Array<{ line: number; score: number }> = [];
@@ -141,33 +172,24 @@ export function selectLines(lines: string[], file: Pick<CandidateFile, "startLin
 }
 
 /**
- * Shows a file read under a message: from the file as it is on disk now, under the session's root
- * when it still exists, else the main checkout. Null for unreadable, large, or binary files.
+ * Shows a file read under a message: a project file only at the canonical path `files` resolves (the
+ * file that was checked), a global document only when shareable. Null for unreadable or binary files,
+ * and for reads whose line range is unknown (the lines shown would not be what the agent read).
  */
-export function snippetReader(index: CatalogIndex, place: SessionPlace): ReadSnippet {
-  const projectRoot = place.projectId === null ? null : index.projectRoot(place.projectId);
+export function snippetReader(index: CatalogIndex, place: SessionPlace, files: ProjectFiles = projectFiles(index, place)): ReadSnippet {
   const documents = new Map(index.documents.map((doc) => [doc.id, doc]));
   const texts = new Map<string, string[] | null>();
   const linesOf = (file: CandidateFile): string[] | null => {
     if (texts.has(file.label)) return texts.get(file.label)!;
-    const paths =
-      file.documentId !== null
-        ? [documents.get(file.documentId)?.path]
-        : file.relPath !== null
-          ? [place.root, projectRoot].map((root) => (root ? join(root, file.relPath!) : undefined))
-          : [];
-    let lines: string[] | null = null;
-    for (const path of paths) {
-      const stat = path ? statOrNull(path) : null;
-      if (!path || !stat?.isFile()) continue;
-      const text = stat.size > MAX_DOCUMENT_BYTES ? null : readTextOrNull(path);
-      lines = text === null || text.includes("\0") ? null : text.split(/\r?\n/);
-      break;
-    }
+    const doc = file.documentId !== null ? documents.get(file.documentId) : undefined;
+    const path = file.relPath !== null ? files.resolve(file.relPath) : doc && doc.scope === "global" && files.sharesGlobal(doc) ? doc.path : null;
+    const text = path ? readTextOrNull(path) : null;
+    const lines = text === null || text.length > 1 << 20 || text.includes("\0") ? null : text.split(/\r?\n/);
     texts.set(file.label, lines);
     return lines;
   };
   return (file, message) => {
+    if (file.rangeUnknown) return null;
     const lines = linesOf(file);
     return lines ? selectLines(lines, file, message) : null;
   };

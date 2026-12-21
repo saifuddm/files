@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync } from "node:fs";
-import { basename, dirname, join, normalize } from "node:path";
+import { basename, dirname, join, normalize, relative } from "node:path";
 import type { Agent, SweepStats } from "@tripup/contracts";
 import { discoverGlobalDocuments, discoverProjectDocuments, globalRoots, PROJECT_SKILL_DIRS, type CatalogFile } from "../catalog/discover.ts";
 import { CatalogStore } from "../catalog/store.ts";
@@ -15,6 +15,7 @@ import { discoverSources } from "./discover.ts";
 import { ingestAntigravity, ingestJsonl, needsIngest, type DiscoveredFile } from "./ingest-file.ts";
 import { IngestStore } from "./store.ts";
 import { Detection, type DetectionOptions } from "../detect/run.ts";
+import { resolveProjectFile, TrackedFiles } from "../detect/blamable.ts";
 import { createProviders, OLLAMA_URL, type Providers } from "../providers/index.ts";
 import { SettingsStore } from "../settings.ts";
 
@@ -230,9 +231,17 @@ export class Sweeper {
       `SELECT rel_path FROM documents WHERE project_id = ? AND kind = 'repo_file'
        UNION SELECT subject FROM fix_proposals WHERE detector = 'misled_by_file' AND scope_project_id = ?`,
     );
+    const tracked = new TrackedFiles();
     for (const project of this.projectRoots()) {
       if (!existsSync(project.root)) continue;
-      const paths = (repoFiles.all(project.id, project.id) as Array<{ rel_path: string }>).map((row) => row.rel_path);
+      // Only files that resolve to themselves inside the project, tracked and blamable; the catalog reads them.
+      const paths = (repoFiles.all(project.id, project.id) as Array<{ rel_path: string }>)
+        .map((row) => row.rel_path)
+        .filter((rel) => {
+          const real = resolveProjectFile(rel, [project.root], tracked);
+          const realRoot = realpathOrNull(project.root);
+          return real !== null && realRoot !== null && relative(realRoot, real) === rel;
+        });
       changed += sync("project", project.id, discoverProjectDocuments(project.root, paths));
     }
     return changed;

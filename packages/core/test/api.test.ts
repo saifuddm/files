@@ -219,7 +219,7 @@ describe("fixes through the API", () => {
       // Nothing shown yet: nothing to acknowledge.
       expect((await rejection(client.acknowledge("fix", "global"))).code).toBe("conflict");
       const shown = await client.fixPrompt(tripup!.key);
-      expect(shown).toMatchObject({ provider: "claude", shape: "fix/2", acknowledged: false });
+      expect(shown).toMatchObject({ provider: "claude", shape: "fix/3", acknowledged: false });
       // The provider changes after the prompt was shown: the acknowledgement is refused.
       await client.updateSettings({ fix: { provider: "codex", model: "m" } });
       expect((await rejection(client.acknowledge("fix", "global", shown))).code).toBe("conflict");
