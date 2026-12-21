@@ -485,6 +485,8 @@ describe("fileKind", () => {
       ["test_parse.py", "test"],
       ["packages/core/test/fixtures/a.json", "test"],
       ["README.md", "docs"],
+      ["docs/spec/data-model.md", "docs"],
+      ["packages/core/test/README.md", "docs"],
       ["docs/api.ts", "docs"],
       ["notes.txt", "docs"],
       ["package.json", "config"],

@@ -75,8 +75,10 @@ export function fileKind(relPath: string): FileKind {
   const dot = name.lastIndexOf(".");
   const ext = dot > 0 ? name.slice(dot + 1) : "";
   const stem = dot > 0 ? name.slice(0, dot) : name;
-  if (dirs.some((dir) => TEST_DIRS.has(dir)) || /[._-](test|spec)$/.test(stem) || /^test_/.test(stem)) return "test";
+  if (/[._-](test|spec)$/.test(stem) || /^test_/.test(stem)) return "test";
+  // A Markdown spec or a README under a test directory is documentation, not a test.
   if (DOC_EXTENSIONS.has(ext) || dirs[0] === "docs" || dirs[0] === "doc") return "docs";
+  if (dirs.some((dir) => TEST_DIRS.has(dir))) return "test";
   if (CONFIG_NAMES.has(name) || CONFIG_EXTENSIONS.has(ext) || name.startsWith(".") || /^(.+\.)?config\.[cm]?[jt]s$/.test(name)) return "config";
   return "code";
 }
