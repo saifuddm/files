@@ -25,7 +25,7 @@ import { CoreError } from "../errors.ts";
 import { generateJson, ProviderError } from "../providers/index.ts";
 import type { ResolvedChoice, SettingsStore } from "../settings.ts";
 import { getTripup, tripupForMember } from "../tripups/query.ts";
-import { applyChanges, fileStates, plannedFiles, restoreBase, revertChanges, FixWriteFailed, type AppliedFile, type WriteFile } from "./apply.ts";
+import { applyChanges, fileStates, keepsOf, plannedFiles, restoreBase, revertChanges, FixWriteFailed, type AppliedFile, type WriteFile } from "./apply.ts";
 import { unifiedDiff } from "./diff.ts";
 import { fixPrompt, promptContext } from "./prompt.ts";
 import { describeTextOnly, FixRejected, isApplicableKind, normalizeProviderOutput, planChanges, type PlannedChange } from "./targets.ts";
@@ -247,7 +247,8 @@ export class FixService {
     } catch (error) {
       throw asConflict(error);
     }
-    const files = plannedFiles(planned);
+    // planChanges keeps the order of the proposal's changes.
+    const files = plannedFiles(planned).map((file, i) => ({ ...file, keeps: keepsOf(output.changes[i]!) }));
     const journal = this.journal(id, "apply", null, files);
     try {
       applyChanges(planned, files, this.backupsDir(), this.options.write);
@@ -326,6 +327,8 @@ export class FixService {
 
   private recordApply(proposalId: number, journalId: number, files: AppliedFile[], at: string) {
     const { id: applyId } = this.db.prepare("INSERT INTO applies (proposal_id, applied_at, files) VALUES (?, ?, ?) RETURNING id").get(proposalId, at, JSON.stringify(files)) as { id: number };
+    const version = this.db.prepare("INSERT OR IGNORE INTO fix_versions (apply_id, path, hash) VALUES (?, ?, ?)");
+    for (const file of files) version.run(applyId, file.path, file.appliedHash);
     this.db.prepare("UPDATE fix_proposals SET status = 'applied', error = NULL, updated_at = ? WHERE id = ?").run(at, proposalId);
     this.db.prepare("UPDATE fix_journal SET state = 'done', apply_id = ?, finished_at = ? WHERE id = ?").run(applyId, at, journalId);
   }

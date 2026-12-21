@@ -290,4 +290,34 @@ export const MIGRATIONS: readonly string[] = [
   ALTER TABLE documents ADD COLUMN user_only INTEGER NOT NULL DEFAULT 0;
   UPDATE documents SET size = NULL WHERE kind = 'skill_file' AND path LIKE '%/SKILL.md';
   `,
+  // Every repository file agents touch (no hashing), and the file a correction blames.
+  `
+  CREATE TABLE file_touches (
+    session_id INTEGER NOT NULL REFERENCES sessions(id),
+    event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+    project_id INTEGER NOT NULL REFERENCES projects(id),
+    rel_path TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    PRIMARY KEY (event_id, rel_path)
+  );
+  CREATE INDEX file_touches_path ON file_touches(project_id, rel_path, session_id);
+  CREATE INDEX file_touches_session ON file_touches(session_id);
+
+  ALTER TABLE corrections ADD COLUMN source_rel TEXT;
+  ALTER TABLE corrections ADD COLUMN source_document_id INTEGER REFERENCES documents(id);
+  ALTER TABLE corrections ADD COLUMN source_why TEXT;
+  ALTER TABLE corrections ADD COLUMN source_lines TEXT;
+  ALTER TABLE corrections ADD COLUMN source_quote TEXT;
+
+  -- The versions of each file an applied fix wrote that still contain the fix (the applied bytes, and
+  -- later edits that keep every edit's new text), so a session had the fix even after the file moved on.
+  CREATE TABLE fix_versions (
+    apply_id INTEGER NOT NULL REFERENCES applies(id),
+    path TEXT NOT NULL,
+    hash TEXT NOT NULL,
+    PRIMARY KEY (apply_id, path, hash)
+  );
+  INSERT OR IGNORE INTO fix_versions (apply_id, path, hash)
+    SELECT a.id, json_extract(f.value, '$.path'), json_extract(f.value, '$.appliedHash') FROM applies a, json_each(a.files) f;
+  `,
 ];

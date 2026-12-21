@@ -23,7 +23,9 @@ function fixture() {
     db.prepare(
       "INSERT INTO fix_proposals (id, tripup_key, detector, scope_project_id, subject, status, provider, kind, prompt, created_at, updated_at) VALUES (?, ?, ?, ?, 's', 'applied', 'claude', ?, 'p', ?, ?)",
     ).run(id, key, detector, project, kind, APPLIED, APPLIED);
-    db.prepare("INSERT INTO applies (proposal_id, applied_at, files) VALUES (?, ?, ?)").run(id, APPLIED, JSON.stringify(files));
+    const { id: applyId } = db.prepare("INSERT INTO applies (proposal_id, applied_at, files) VALUES (?, ?, ?) RETURNING id").get(id, APPLIED, JSON.stringify(files)) as { id: number };
+    // As apply records them: the applied bytes of each file.
+    for (const file of files as Array<{ path: string; appliedHash: string }>) db.prepare("INSERT INTO fix_versions (apply_id, path, hash) VALUES (?, ?, ?)").run(applyId, file.path, file.appliedHash);
   };
   fix(1, "loop", "reread_loop", 1, [{ path: "/r/AGENTS.md", newFile: false, backup: "b", baseHash: "H0", appliedHash: "H1" }]);
   fix(2, "unused", "unused_skill", null, [{ path: "/g/skills/x/SKILL.md", newFile: false, backup: "b", baseHash: "S0", appliedHash: "S1" }], "skill_description");

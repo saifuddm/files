@@ -22,6 +22,7 @@ export function Sidebar({ nav, navigate }: { nav: Nav; navigate: Navigate }) {
     <nav className="hair-r grid content-start gap-px bg-card px-2 py-2.5" aria-label="Sections">
       {item("tripups", "alert", "Trip-ups", tripups.data?.length)}
       {item("followups", "pulse", "Follow-up", followups.data?.length)}
+      {item("files", "file", "Files")}
       {item("usage", "book", "Skills and docs")}
       <div className="px-2 pt-3 pb-1 text-[11px] text-muted-fg">Preferences</div>
       {item("settings", "settings", "Settings")}

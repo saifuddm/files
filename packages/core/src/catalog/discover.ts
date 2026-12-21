@@ -1,5 +1,6 @@
 import { basename, extname, isAbsolute, join, relative } from "node:path";
 import type { DocumentKind } from "@tripup/contracts";
+import { isBlamablePath } from "../detect/blamable.ts";
 import { readDirOrEmpty, realpathOrNull, statOrNull } from "../fs.ts";
 
 /** A document file found on disk (docs/ARCHITECTURE.md, Catalog). */
@@ -57,15 +58,22 @@ export function discoverGlobalDocuments(home: string): CatalogFile[] {
 export const PROJECT_SKILL_DIRS = [join(".claude", "skills"), join(".agents", "skills")];
 const PROJECT_INSTRUCTION_FILES = ["AGENTS.md", "CLAUDE.md"];
 
-export function discoverProjectDocuments(root: string): CatalogFile[] {
+/**
+ * A project's documents: its instruction files, its skills, and `repoFiles`, the project-relative
+ * paths of other files Tripup keeps versions of (kind `repo_file`: a file a fix was generated for). A
+ * path that is not blamable (binary, generated, a secret) or that resolves outside the project (a
+ * symlink) is left out.
+ */
+export function discoverProjectDocuments(root: string, repoFiles: readonly string[] = []): CatalogFile[] {
   return collect(
     root,
     PROJECT_INSTRUCTION_FILES.map((name) => join(root, name)),
     PROJECT_SKILL_DIRS.map((dir) => ({ dir: join(root, dir), readOnly: false })),
+    repoFiles.filter(isBlamablePath).map((relPath) => join(root, relPath)),
   );
 }
 
-function collect(base: string, instructionFiles: string[], skillRoots: Root[]): CatalogFile[] {
+function collect(base: string, instructionFiles: string[], skillRoots: Root[], repoFiles: string[] = []): CatalogFile[] {
   const seen = new Set<string>();
   const out: CatalogFile[] = [];
   const realBase = realpathOrNull(base) ?? base;
@@ -91,6 +99,12 @@ function collect(base: string, instructionFiles: string[], skillRoots: Root[]): 
     for (const skillDir of findSkillDirs(root)) {
       for (const file of listFiles(skillDir)) add(file, "skill_file", skillDir, root.readOnly);
     }
+  }
+  // Last, so a blamed AGENTS.md or skill file keeps its own kind. A symlink out of the project is never a project document.
+  for (const file of repoFiles) {
+    const real = realpathOrNull(file);
+    const rel = real ? relative(realBase, real) : "..";
+    if (rel !== "" && !rel.startsWith("..") && !isAbsolute(rel)) add(file, "repo_file", null, false);
   }
   return out;
 }

@@ -5,6 +5,7 @@ import { ProviderId, ProviderRole } from "./providers.ts";
 
 /** The fix ladder, weakest first (docs/ARCHITECTURE.md, Fixes). `architecture` is advice only. */
 export const FixKind = z.enum([
+  "file_edit",
   "doc_edit",
   "skill_edit",
   "skill_description",
@@ -18,6 +19,7 @@ export const FIX_LADDER: readonly FixKind[] = FixKind.options;
 
 /** Kinds v1 can apply; hook and lint_rule are shown as text only. */
 export const APPLICABLE_FIX_KINDS: readonly FixKind[] = [
+  "file_edit",
   "doc_edit",
   "skill_edit",
   "skill_description",

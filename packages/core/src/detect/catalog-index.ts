@@ -175,7 +175,8 @@ export class CatalogIndex {
     return this.projectRoots.get(projectId) ?? null;
   }
 
-  private relToRoot(path: string, place: SessionPlace): string | null {
+  /** `path` relative to the session's root (the worktree it ran in), or null outside it or without a project. */
+  relToRoot(path: string, place: SessionPlace): string | null {
     if (place.projectId === null || !place.root || !isAbsolute(path)) return null;
     const rel = relative(place.root, path);
     return rel === "" || rel.startsWith("..") || isAbsolute(rel) ? null : rel;

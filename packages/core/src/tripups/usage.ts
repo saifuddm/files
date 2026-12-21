@@ -17,7 +17,7 @@ export function documentUsage(db: Db, scope: Scope | null): DocumentUsage[] {
   const docs = db
     .prepare(
       `SELECT d.id, d.scope, d.project_id, d.path, d.rel_path, d.kind, d.skill_name, d.read_only, d.current_hash
-       FROM documents d WHERE d.gone_at IS NULL AND ${filter.sql} ORDER BY d.rel_path`,
+       FROM documents d WHERE d.gone_at IS NULL AND d.kind != 'repo_file' AND ${filter.sql} ORDER BY d.rel_path`,
     )
     .all(...filter.params) as Array<{
     id: number;

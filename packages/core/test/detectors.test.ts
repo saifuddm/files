@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { isUserOnlySkill } from "../src/catalog/markdown.ts";
 import { CatalogIndex, type IndexedDocument } from "../src/detect/catalog-index.ts";
-import { clusterCorrections, correctionCandidates, correctionsFromOutput, type StoredCorrection } from "../src/detect/corrections.ts";
+import { fileKind } from "@tripup/contracts";
+import { classifyRequest, clusterCorrections, correctionCandidates, correctionsFromOutput, misledByFileFindings, type BlamedCorrection, type StoredCorrection } from "../src/detect/corrections.ts";
+import { fileOfEvent, loadedFiles, selectLines } from "../src/detect/session-files.ts";
 import { detectSession, type DetectEvent, type DetectSession } from "../src/detect/detectors.ts";
 import { UNUSED_SKILL_MIN_SESSIONS, unusedSkillFindings } from "../src/detect/unused-skill.ts";
 
@@ -41,7 +43,8 @@ function ev(kind: string, fields: Partial<DetectEvent> = {}, data: Record<string
     id,
     sourceFileId: 1,
     kind,
-    ts: `2026-12-01T10:00:${String(id % 60).padStart(2, "0")}.000Z`,
+    // Increasing with the id: corrections take events in time order.
+    ts: new Date(Date.UTC(2026, 11, 1, 10) + id * 1000).toISOString(),
     path: null,
     startLine: null,
     endLine: null,
@@ -254,9 +257,15 @@ describe("repeated_correction", () => {
       { ...ev("user_message", {}, { text: "add a dark mode toggle" }), dedupeKey: "claude:u2" },
     ];
     const candidates = correctionCandidates(events.map((e) => ({ dedupeKey: null, ...e })));
-    expect(candidates).toEqual([{ key: "claude:u1", text: "no, we use pnpm here", actions: ["ran: npm install"] }]);
-    const output = { corrections: [{ messageId: "m1", rule: "Use pnpm, not npm.", appliesTo: { tool: "shell", pattern: "npm install" } }, { messageId: "m9", rule: "x", appliesTo: { tool: null, pattern: null } }] };
-    expect(correctionsFromOutput(output, candidates)).toEqual([{ messageKey: "claude:u1", rule: "Use pnpm, not npm.", tool: "shell", pattern: "npm install" }]);
+    expect(candidates).toEqual([{ key: "claude:u1", text: "no, we use pnpm here", actions: ["ran: npm install"], files: [] }]);
+    const none = { fileId: null, quote: null, why: null };
+    const output = {
+      corrections: [
+        { messageId: "m1", rule: "Use pnpm, not npm.", appliesTo: { tool: "shell", pattern: "npm install" }, source: none },
+        { messageId: "m9", rule: "x", appliesTo: { tool: null, pattern: null }, source: none },
+      ],
+    };
+    expect(correctionsFromOutput(output, candidates)).toEqual([{ messageKey: "claude:u1", rule: "Use pnpm, not npm.", tool: "shell", pattern: "npm install", source: null, quote: null, why: null }]);
   });
 
   it("clusters rules by wording across sessions and needs two sessions; the oldest rule names the cluster", () => {
@@ -295,5 +304,199 @@ describe("repeated_correction", () => {
     expect(new Set(second.findings.map((f) => f.subject))).toEqual(new Set(["Use pnpm instead of npm here."]));
     expect(second.findings).toHaveLength(3);
     expect(second.created).toEqual([]);
+  });
+});
+
+describe("misled_by_file", () => {
+  const place = { projectId: 7, root: WORKTREE };
+  const everyFileTracked = { tracked: () => true };
+  const files = fileOfEvent(index, place, everyFileTracked);
+  const message = (text: string, key: string) => ({ ...ev("user_message", {}, { text }), dedupeKey: key });
+  const withKeys = (events: Array<DetectEvent & { dedupeKey?: string }>) => events.map((e) => ({ dedupeKey: null, ...e }));
+  const labels = (candidates: ReturnType<typeof correctionCandidates>) => candidates.map((c) => c.files.map((f) => [f.label, f.loaded ? "loaded" : f.startLine === null ? "whole" : `${f.startLine}-${f.endLine}`]));
+
+  it("lists loaded instructions, then files read since the last compaction, newest last; never secrets, its own edits, or files outside the project", () => {
+    const candidates = correctionCandidates(
+      withKeys([
+        read(`${WORKTREE}/src/old.ts`),
+        message("no, that's wrong", "u1"),
+        read(`${WORKTREE}/docs/setup.md`, { startLine: 1, endLine: 40 }, { whole: false }),
+        read(`${WORKTREE}/src/db.ts`),
+        ev("edit", { path: `${WORKTREE}/src/db.ts` }),
+        read(`${WORKTREE}/missing.ts`, { evidence: "missing" }),
+        read(`/elsewhere/notes.md`),
+        read(`${WORKTREE}/.git/config`),
+        read(`${WORKTREE}/.env`),
+        read(`${WORKTREE}/node_modules/x/index.js`),
+        // A worktree session reading the main checkout by its absolute path.
+        read(`${REPO}/src/main.ts`),
+        ev("skill_load", {}, { name: "demo" }),
+        // Read again: moves to the end with its latest range.
+        read(`${WORKTREE}/docs/setup.md`, { startLine: 10, endLine: 20 }, { whole: false }),
+        message("no, we use pnpm, the doc is stale", "u2"),
+        ev("compaction"),
+        read(`${WORKTREE}/src/new.ts`),
+        message("wrong again", "u3"),
+      ]),
+      files,
+      loadedFiles(index, place, "claude"),
+    );
+    expect(labels(candidates)).toEqual([
+      [
+        ["AGENTS.md", "loaded"],
+        ["src/old.ts", "whole"],
+      ],
+      [
+        ["AGENTS.md", "loaded"],
+        ["src/old.ts", "whole"],
+        ["src/main.ts", "whole"],
+        ["~/.agents/skills/demo/SKILL.md", "whole"],
+        ["docs/setup.md", "10-20"],
+      ],
+      [
+        ["AGENTS.md", "loaded"],
+        ["src/new.ts", "whole"],
+      ],
+    ]);
+    expect(candidates[1]!.files.find((f) => f.label.startsWith("~/"))).toMatchObject({ relPath: null, documentId: SKILL.id });
+    // Files git does not track are never listed.
+    expect(correctionCandidates(withKeys([read(`${WORKTREE}/src/old.ts`), message("no", "u1")]), fileOfEvent(index, place, { tracked: () => false }))[0]!.files).toEqual([]);
+  });
+
+  it("keeps a blame only with a quote from the lines shown for that file under that message", () => {
+    const candidates = correctionCandidates(
+      withKeys([read(`${WORKTREE}/a.md`), message("no, wrong", "u1"), ev("compaction"), read(`${WORKTREE}/b.md`), message("no, wrong again", "u2")]),
+      files,
+    );
+    const shownLines: Record<string, string[]> = { "a.md": ["1| Run npm install first."], "b.md": ["4|   Deploy with   make ship."] };
+    const request = classifyRequest(candidates, (file) => shownLines[file.label] ?? null);
+    expect(request.prompt).toContain("- f1: a.md (whole file)\n    1| Run npm install first.");
+    const correction = (messageId: string, fileId: string | null, quote: string | null) => ({
+      messageId,
+      rule: `rule ${messageId} ${fileId} ${quote}`,
+      appliesTo: { tool: null, pattern: null },
+      source: { fileId, quote, why: " stale " },
+    });
+    const sources = correctionsFromOutput(
+      {
+        corrections: [
+          correction("m1", "f1", "Run npm install"),
+          correction("m1", "f2", "Deploy with make ship"), // f2 was not listed under m1
+          correction("m2", "f2", "Deploy  with make\nship."), // whitespace differs: still the shown text
+          correction("m2", "f2", "Deploy with npm"), // not in the shown lines
+          correction("m2", "f2", "make"), // too short to prove anything
+          correction("m1", "f1", "4| Run npm install"), // a line number is not file text
+        ],
+      },
+      candidates,
+      request.shown,
+    ).map((c) => [c.source?.label ?? null, c.quote, c.why]);
+    expect(sources).toEqual([
+      ["a.md", "Run npm install", "stale"],
+      [null, null, null],
+      ["b.md", "Deploy with make ship.", "stale"],
+      [null, null, null],
+      [null, null, null],
+      [null, null, null],
+    ]);
+  });
+
+  it("shows the lines that share the most words with the correction, else the first lines", () => {
+    const lines = Array.from({ length: 40 }, (_, i) => `line ${i + 1}`);
+    lines[29] = "Install dependencies with npm install.";
+    lines[4] = "npm is fine here";
+    expect(selectLines(lines, { startLine: null, endLine: null }, "no, we use pnpm install, not npm install")).toEqual([
+      "3| line 3",
+      "4| line 4",
+      "5| npm is fine here",
+      "6| line 6",
+      "7| line 7",
+      "28| line 28",
+      "29| line 29",
+      "30| Install dependencies with npm install.",
+      "31| line 31",
+      "32| line 32",
+    ]);
+    // Only within the read's range.
+    expect(selectLines(lines, { startLine: 10, endLine: 12 }, "npm install")).toEqual(["10| line 10", "11| line 11", "12| line 12"]);
+  });
+
+  it("makes one finding per session and file, from a single correction, in the file's scope", () => {
+    const blame = (sessionId: number, eventId: number, ts: string, subject: string, scopeProjectId: number | null, rule: string): BlamedCorrection => ({
+      sessionId,
+      eventId,
+      ts,
+      rule,
+      why: `why ${rule}`,
+      scopeProjectId,
+      subject,
+      label: subject,
+      documentId: null,
+      applicable: false,
+    });
+    const findings = misledByFileFindings([
+      blame(1, 12, "2026-12-01T02", "docs/setup.md", 7, "Use pnpm."),
+      blame(1, 11, "2026-12-01T01", "docs/setup.md", 7, "Use pnpm."),
+      blame(2, 20, "2026-12-02", "docs/setup.md", 7, "Run make test."),
+      blame(2, 21, "2026-12-02", `${HOME}/.claude/CLAUDE.md`, null, "Ask before pushing."),
+    ]);
+    expect(findings.map((f) => [f.sessionId, f.scopeProjectId, f.subject, f.eventIds, f.firstTs, f.lastTs, f.data])).toEqual([
+      [1, 7, "docs/setup.md", [11, 12], "2026-12-01T01", "2026-12-01T02", { rules: ["Use pnpm."], whys: ["why Use pnpm."] }],
+      [2, 7, "docs/setup.md", [20], "2026-12-02", "2026-12-02", { rules: ["Run make test."], whys: ["why Run make test."] }],
+      [2, null, `${HOME}/.claude/CLAUDE.md`, [21], "2026-12-02", "2026-12-02", { rules: ["Ask before pushing."], whys: ["why Ask before pushing."] }],
+    ]);
+  });
+});
+
+describe("file touches", () => {
+  it("records reads and edits of any file under the session root, once per call, an edit winning over a read", () => {
+    const { fileTouches } = detectSession(
+      session([
+        read(`${WORKTREE}/src/a.ts`, { callId: "c1" }),
+        read(`${WORKTREE}/src/a.ts`, { callId: "c1" }),
+        ev("edit", { path: `${WORKTREE}/src/b.ts`, callId: "c2" }),
+        read(`${WORKTREE}/src/b.ts`, { callId: "c2" }),
+        read(`${WORKTREE}/src/gone.ts`, { evidence: "missing" }),
+        read(`${WORKTREE}/.git/HEAD`),
+        read(`${REPO}/src/a.ts`),
+        ev("search", { path: `${WORKTREE}/src` }),
+      ]),
+      index,
+      env,
+    );
+    expect(fileTouches.map((t) => [t.relPath, t.kind])).toEqual([
+      ["src/a.ts", "read"],
+      ["src/b.ts", "edit"],
+    ]);
+    expect(detectSession(session([read(`${WORKTREE}/src/a.ts`)], { projectId: null }), index, env).fileTouches).toEqual([]);
+  });
+});
+
+describe("fileKind", () => {
+  it("tells code, tests, docs, config, instructions, and skills apart by path", () => {
+    const cases: Array<[string, string]> = [
+      ["src/parse.ts", "code"],
+      ["src/test-utils.ts", "code"],
+      ["src/contest.ts", "code"],
+      ["src/parse.test.ts", "test"],
+      ["src/parse.spec.tsx", "test"],
+      ["pkg/parse_test.go", "test"],
+      ["tests/test_parse.py", "test"],
+      ["test_parse.py", "test"],
+      ["packages/core/test/fixtures/a.json", "test"],
+      ["README.md", "docs"],
+      ["docs/api.ts", "docs"],
+      ["notes.txt", "docs"],
+      ["package.json", "config"],
+      [".github/workflows/ci.yml", "config"],
+      ["vite.config.ts", "config"],
+      ["Makefile", "config"],
+      [".env.example", "config"],
+      ["AGENTS.md", "instructions"],
+      ["apps/web/CLAUDE.md", "instructions"],
+      [".agents/skills/x/SKILL.md", "skill"],
+      ["~/.claude/skills/x/references/api.md", "skill"],
+    ];
+    expect(cases.map(([path]) => [path, fileKind(path)])).toEqual(cases);
   });
 });

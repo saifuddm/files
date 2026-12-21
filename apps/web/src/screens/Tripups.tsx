@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { fixableMembers, unusedSkillGroups, type Tripup, type TripupDetail } from "@tripup/contracts";
 import type { Nav, Navigate } from "../App.tsx";
-import { AGENT_LABEL, agentsLabel, ALL_SCOPE, apiScope, count, day, DETECTOR_LABEL, plural, scopeTag, tildify } from "../format.ts";
+import { AGENT_LABEL, agentsLabel, ALL_SCOPE, apiScope, count, day, DETECTOR_LABEL, FILE_KIND_LABEL, plural, scopeTag, tildify } from "../format.ts";
 import { Icon } from "../icons.tsx";
 import { useLive, useResource } from "../live.tsx";
 import { useDetectStatus, useScopes } from "../resources.ts";
@@ -16,7 +16,7 @@ export const sortTripups = (tripups: readonly Tripup[]) =>
 /** Unused skills from plugins and synced sources: read-only, so nothing to fix here; grouped at the bottom. */
 const isReadOnlyRollup = (tripup: Tripup) => tripup.detector === "unused_skill" && tripup.noFixReason === "read_only";
 
-const NO_FIX_TAG = { read_only: "Read-only", manual_only: "Manual-only" } as const;
+const NO_FIX_TAG = { read_only: "Read-only", manual_only: "Manual-only", not_found: "File not found" } as const;
 
 export function TripupsScreen({ nav, navigate }: { nav: Nav; navigate: Navigate }) {
   const scopes = useScopes();
@@ -42,6 +42,7 @@ export function TripupsScreen({ nav, navigate }: { nav: Nav; navigate: Navigate 
       meta={
         <>
           <span className="tag">{DETECTOR_LABEL[tripup.detector]}</span>
+          {tripup.fileKind && <span className="tag">{FILE_KIND_LABEL[tripup.fileKind]}</span>}
           {nav.scope === ALL_SCOPE && <span className="tag">{scopeTag(tripup.scope, scopes.data)}</span>}
           {tripup.sessions > 0 && (
             <span>
@@ -145,6 +146,7 @@ export function TripupView({ tripup, nav, navigate }: { tripup: TripupDetail; na
         tags={
           <>
             <span className="tag">{DETECTOR_LABEL[tripup.detector]}</span>
+            {tripup.fileKind && <span className="tag">{FILE_KIND_LABEL[tripup.fileKind]}</span>}
             <span className="tag">{scopeTag(tripup.scope, scopes.data)}</span>
             {tripup.agents.length > 0 && <span className="tag">{agentsLabel(tripup.agents)}</span>}
             {tripup.sessions > 0 && <span className="tag">{plural(tripup.sessions, "session")}</span>}
@@ -157,10 +159,10 @@ export function TripupView({ tripup, nav, navigate }: { tripup: TripupDetail; na
         title={
           <>
             What the agent had
-            {tripup.document && (
+            {(tripup.document || tripup.fileKind) && (
               <>
                 {" · "}
-                <span className="selectable font-mono text-[11px]">{tildify(tripup.document.path)}</span>
+                <span className="selectable font-mono text-[11px]">{tripup.document ? tildify(tripup.document.path) : tildify(tripup.subject)}</span>
               </>
             )}
           </>
@@ -237,7 +239,9 @@ export function TripupView({ tripup, nav, navigate }: { tripup: TripupDetail; na
         </Section>
       )}
 
-      {tripup.evidence.length > 0 && (
+      {tripup.blames.length > 0 && <Blames tripup={tripup} />}
+
+      {tripup.evidence.length > 0 && tripup.detector !== "misled_by_file" && (
         <Section title="What happened">
           <div>
             {tripup.evidence.map((item, i) => (
@@ -267,5 +271,34 @@ export function TripupView({ tripup, nav, navigate }: { tripup: TripupDetail; na
         navigate={navigate}
       />
     </Detail>
+  );
+}
+
+/** The corrections that blamed a file: what you wrote, the text in the file that misled the agent, and the rule. */
+function Blames({ tripup }: { tripup: TripupDetail }) {
+  const file = tripup.detector === "misled_by_file";
+  return (
+    <Section title={file ? `Why you corrected the agent (${tripup.blames.length})` : `Files that misled the agent (${tripup.blames.length})`}>
+      <div>
+        {tripup.blames.map((blame, i) => (
+          <div key={`${blame.sessionId}:${blame.ts}:${i}`} className={`grid grid-cols-[52px_76px_minmax(0,1fr)] items-baseline gap-2 py-2 text-xs ${i > 0 ? "hair-t" : ""}`}>
+            <span className="text-[11px] text-muted-fg tabular-nums">{day(blame.ts)}</span>
+            <span className="text-[11px] text-muted-fg">{AGENT_LABEL[blame.agent]}</span>
+            <span className="grid min-w-0 gap-1">
+              <span className="selectable line-clamp-3 text-pretty">“{blame.message}”</span>
+              {!file && <span className="font-mono text-[11px] text-muted-fg">{tildify(blame.file)}</span>}
+              {blame.quote && (
+                <span className="selectable font-mono text-[11px] break-words">
+                  <span className="text-muted-fg">{blame.linesRead === "loaded" ? "loaded at start: " : blame.linesRead ? `read lines ${blame.linesRead}: ` : "read: "}</span>
+                  <mark className="rounded-sm bg-[color-mix(in_srgb,var(--warning)_22%,transparent)] text-fg">{blame.quote}</mark>
+                </span>
+              )}
+              {blame.why && <span className="text-muted-fg text-pretty">{blame.why}</span>}
+              <span className="text-[11px] text-muted-fg">Rule: {blame.rule}</span>
+            </span>
+          </div>
+        ))}
+      </div>
+    </Section>
   );
 }

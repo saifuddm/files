@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { closeSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
+import type { FixChange } from "@tripup/contracts";
 import { realpathOrNull } from "../fs.ts";
 import { FixRejected, readBytesOrNull, sha256, type PlannedChange } from "./targets.ts";
 
@@ -24,6 +25,31 @@ export interface AppliedFile {
   backup: string | null;
   baseHash: string | null;
   appliedHash: string;
+  /**
+   * What a later version must hold to still have the fix: every edit's new text (`present`), and no
+   * text an edit replaced that its new text does not contain (`absent`). Missing on applies recorded
+   * before Tripup kept them; then only the applied bytes count.
+   */
+  keeps?: FixKeeps;
+}
+
+export interface FixKeeps {
+  present: string[];
+  absent: string[];
+}
+
+/** What a later version of the file must hold to still have this change. */
+export function keepsOf(change: FixChange): FixKeeps {
+  if ("newContent" in change) return { present: change.newContent.trim() ? [change.newContent.trim()] : [], absent: [] };
+  return {
+    present: change.edits.map((edit) => edit.newText.trim()).filter(Boolean),
+    absent: change.edits.filter((edit) => !edit.newText.includes(edit.oldText)).map((edit) => edit.oldText),
+  };
+}
+
+/** The text still has the change: every present text, and none of the absent ones. */
+export function hasKeeps(text: string, keeps: FixKeeps): boolean {
+  return keeps.present.every((part) => text.includes(part)) && keeps.absent.every((part) => !text.includes(part));
 }
 
 /**

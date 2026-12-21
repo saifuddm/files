@@ -1,5 +1,6 @@
 import { z } from "zod";
-import { DocumentUsage, Tripup, TripupDetail } from "./findings.ts";
+import { DocumentUsage, FileUsage, Tripup, TripupDetail } from "./findings.ts";
+import { FileKind } from "./catalog.ts";
 import { FixProposal, PromptPreview } from "./fixes.ts";
 import { Followup, FollowupDetail } from "./followups.ts";
 import { ModelInfo, ProviderId, ProviderRole, ProviderStatus } from "./providers.ts";
@@ -144,6 +145,7 @@ export const API = {
   tripups: { method: "GET", path: "/v1/tripups", query: z.object({ scope: z.string().optional() }), response: z.array(Tripup) },
   tripup: { method: "GET", path: "/v1/tripups/:key", response: TripupDetail },
   usage: { method: "GET", path: "/v1/usage", query: z.object({ scope: z.string().optional() }), response: z.array(DocumentUsage) },
+  files: { method: "GET", path: "/v1/files", query: z.object({ scope: z.string(), kind: FileKind.optional() }), response: z.array(FileUsage) },
   fixPrompt: {
     method: "GET",
     path: "/v1/tripups/:key/fix-prompt",

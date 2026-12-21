@@ -8,16 +8,20 @@ import { CatalogIndex, type Skill } from "./catalog-index.ts";
 import {
   ClassifyOutput,
   classifyPrompt,
+  classifyRequest,
   clusterCorrections,
   correctionCandidates,
   correctionsFromOutput,
+  misledByFileFindings,
+  type BlamedCorrection,
   type CorrectionCluster,
   type StoredCorrection,
 } from "./corrections.ts";
+import { TrackedFiles } from "./blamable.ts";
+import { fileOfEvent, loadedFiles, placeOfRow, placeOfSession, snippetReader } from "./session-files.ts";
 import { DETECTOR_VERSIONS, detectSession, SESSION_DETECTORS, tripupKey, type DetectEnv, type DetectEvent, type FindingDraft } from "./detectors.ts";
 import { UNUSED_SKILL_WINDOW_DAYS, unusedSkillFindings } from "./unused-skill.ts";
 import { isAcknowledged } from "../acks.ts";
-import { sessionRoot } from "../projects/resolve.ts";
 
 /**
  * Detection in the ingest worker, after each sweep (docs/ARCHITECTURE.md, Detectors). Sessions idle
@@ -67,7 +71,9 @@ export class Detection {
     const index = CatalogIndex.load(this.db);
     const sessionsDetected = this.detectSessions(index);
     this.detectUnusedSkills(index);
-    const classified = await this.classify(signal);
+    const classified = await this.classify(index, signal);
+    // Every pass: a blamed file joins the catalog on the sweep after its correction, and its findings then link to it.
+    this.detectMisledByFile();
     return { sessionsDetected, ...classified };
   }
 
@@ -102,6 +108,8 @@ export class Detection {
       project_root: string | null;
     }>;
     const deleteTouches = this.db.prepare("DELETE FROM document_touches WHERE session_id = ?");
+    const deleteFileTouches = this.db.prepare("DELETE FROM file_touches WHERE session_id = ?");
+    const insertFileTouch = this.db.prepare("INSERT OR IGNORE INTO file_touches (session_id, event_id, project_id, rel_path, kind) VALUES (?, ?, ?, ?, ?)");
     const insertTouch = this.db.prepare("INSERT OR IGNORE INTO document_touches (session_id, event_id, document_id, direct) VALUES (?, ?, ?, ?)");
     const deleteFindings = this.db.prepare(`DELETE FROM findings WHERE session_id = ? AND detector IN (${SESSION_DETECTORS.map((d) => `'${d}'`).join(", ")})`);
     const markDetected = this.markDetected();
@@ -109,8 +117,7 @@ export class Detection {
     for (let start = 0; start < pending.length; start += BATCH_SESSIONS) {
       const batch = pending.slice(start, start + BATCH_SESSIONS).map((session) => {
         // A deleted worktree has no root on record: infer it, so its paths still map to project documents.
-        const root = session.project_id === null ? session.root : sessionRoot({ root: session.root, cwd: session.cwd, via: session.project_via }, session.project_root);
-        const place = { projectId: session.project_id, root };
+        const place = placeOfRow(session);
         return { session, result: detectSession({ id: session.id, agent: session.agent, ...place, events: this.loadEvents(session.id) }, index, this.env) };
       });
       const now = new Date(this.now()).toISOString();
@@ -118,6 +125,8 @@ export class Detection {
         for (const { session, result } of batch) {
           deleteTouches.run(session.id);
           for (const touch of result.touches) insertTouch.run(session.id, touch.eventId, touch.documentId, touch.direct ? 1 : 0);
+          deleteFileTouches.run(session.id);
+          for (const touch of result.fileTouches) insertFileTouch.run(session.id, touch.eventId, session.project_id, touch.relPath, touch.kind);
           deleteFindings.run(session.id);
           for (const finding of result.findings) insertFinding(finding);
           for (const detector of SESSION_DETECTORS) markDetected.run(session.id, detector, DETECTOR_VERSIONS[detector], session.last_event_at, now, null, null);
@@ -155,7 +164,7 @@ export class Detection {
   }
 
   /** repeated_correction: classify a bounded batch of candidate sessions, then re-cluster their scopes. */
-  private async classify(signal?: AbortSignal): Promise<Omit<DetectionStats, "sessionsDetected">> {
+  private async classify(index: CatalogIndex, signal?: AbortSignal): Promise<Omit<DetectionStats, "sessionsDetected">> {
     const stats = { sessionsClassified: 0, classificationsFailed: 0 };
     if (this.classifyPerPass === 0 || signal?.aborted) return stats;
     const choice = await this.settings.resolve("detect");
@@ -172,10 +181,12 @@ export class Detection {
       if (ok === undefined) acknowledged.set(projectId, (ok = isAcknowledged(this.db, "detect", scopeKey({ kind: "project", projectId }), choice.provider.id)));
       return ok;
     };
+    const tracked = new TrackedFiles();
     for (const session of pending) {
       if (signal?.aborted || stats.sessionsClassified + stats.classificationsFailed >= this.classifyPerPass) break;
       if (!mayClassify(session.project_id)) continue;
-      const candidates = correctionCandidates(this.loadEvents(session.id));
+      const place = placeOfSession(this.db, session.id);
+      const candidates = correctionCandidates(this.loadEvents(session.id), fileOfEvent(index, place, tracked), loadedFiles(index, place, place.agent));
       const now = () => new Date(this.now()).toISOString();
       if (candidates.length === 0) {
         transaction(this.db, () => {
@@ -186,19 +197,26 @@ export class Detection {
         continue;
       }
       try {
+        const request = classifyRequest(candidates, snippetReader(index, place));
         const { value, raw } = await generateJson(choice.provider, {
-          prompt: classifyPrompt(candidates),
+          prompt: request.prompt,
           schema: ClassifyOutput,
           model: choice.model,
           effort: "low",
           role: "detect",
           ...(signal ? { signal } : {}),
         });
-        const corrections = correctionsFromOutput(value, candidates);
+        const corrections = correctionsFromOutput(value, candidates, request.shown);
         transaction(this.db, () => {
           this.db.prepare("DELETE FROM corrections WHERE session_id = ?").run(session.id);
-          const insert = this.db.prepare("INSERT OR IGNORE INTO corrections (session_id, message_key, rule, applies_tool, applies_pattern) VALUES (?, ?, ?, ?, ?)");
-          for (const c of corrections) insert.run(session.id, c.messageKey, c.rule, c.tool, c.pattern);
+          const insert = this.db.prepare(
+            `INSERT OR IGNORE INTO corrections (session_id, message_key, rule, applies_tool, applies_pattern, source_rel, source_document_id, source_why, source_lines, source_quote)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          );
+          for (const c of corrections) {
+            const lines = c.source?.loaded ? "loaded" : c.source && c.source.startLine !== null ? `${c.source.startLine}-${c.source.endLine ?? "end"}` : null;
+            insert.run(session.id, c.messageKey, c.rule, c.tool, c.pattern, c.source?.relPath ?? null, c.source?.documentId ?? null, c.why, lines, c.quote);
+          }
           markDetected.run(session.id, "repeated_correction", version, session.last_event_at, now(), null, raw.slice(0, 20_000));
         });
         stats.sessionsClassified++;
@@ -214,7 +232,11 @@ export class Detection {
     return stats;
   }
 
-  /** Replaces a project's repeated_correction findings with a fresh clustering of its corrections. */
+  /**
+   * Replaces a project's repeated_correction findings with a fresh clustering of its corrections. A
+   * correction that blames a file stays in its rule's cluster too: blame is a model's judgment, and a
+   * rule repeated across sessions is the stronger signal.
+   */
   private clusterScope(projectId: number) {
     const corrections = this.db
       .prepare(
@@ -234,6 +256,57 @@ export class Detection {
       for (const cluster of created) insertCluster.run(projectId, cluster.rule, cluster.negated ? 1 : 0);
       this.db.prepare("DELETE FROM findings WHERE detector = 'repeated_correction' AND scope_project_id = ?").run(projectId);
       for (const finding of findings) insertFinding(finding);
+    });
+  }
+
+  /**
+   * misled_by_file: one finding per (session, blamed file), recomputed every pass from the stored
+   * corrections. A project file is its project's trip-up (subject: its project-relative path); a
+   * global document is a global trip-up (subject: its path). Whether it can be fixed is decided when
+   * the trip-up is read (the file may join the catalog, change, or go away later).
+   */
+  private detectMisledByFile() {
+    const rows = this.db
+      .prepare(
+        `SELECT c.session_id, s.project_id, e.id AS event_id, e.ts, c.rule, c.source_why, c.source_rel,
+                gd.id AS document_id, gd.read_only, gd.path AS global_path, gd.rel_path AS global_rel
+         FROM corrections c
+         JOIN sessions s ON s.id = c.session_id
+         JOIN events e ON e.dedupe_key = c.message_key
+         LEFT JOIN documents gd ON gd.id = c.source_document_id AND gd.gone_at IS NULL
+         WHERE s.project_id IS NOT NULL AND (c.source_rel IS NOT NULL OR gd.id IS NOT NULL)`,
+      )
+      .all() as Array<{
+      session_id: number;
+      project_id: number;
+      event_id: number;
+      ts: string;
+      rule: string;
+      source_why: string | null;
+      source_rel: string | null;
+      document_id: number | null;
+      read_only: number | null;
+      global_path: string | null;
+      global_rel: string | null;
+    }>;
+    const blamed = rows.map(
+      (row): BlamedCorrection => ({
+        sessionId: row.session_id,
+        eventId: row.event_id,
+        ts: row.ts,
+        rule: row.rule,
+        why: row.source_why,
+        scopeProjectId: row.source_rel !== null ? row.project_id : null,
+        subject: row.source_rel ?? row.global_path!,
+        label: row.source_rel ?? `~/${row.global_rel}`,
+        documentId: row.source_rel !== null ? null : row.document_id,
+        applicable: row.source_rel !== null || row.read_only === 0,
+      }),
+    );
+    const insertFinding = this.insertFinding();
+    transaction(this.db, () => {
+      this.db.prepare("DELETE FROM findings WHERE detector = 'misled_by_file'").run();
+      for (const finding of misledByFileFindings(blamed)) insertFinding(finding);
     });
   }
 
@@ -327,10 +400,13 @@ export function classificationSessions(
  * Null when the project has none.
  */
 export function detectPromptSample(db: Db, projectId: number, now = Date.now()): string | null {
+  const index = CatalogIndex.load(db);
+  const tracked = new TrackedFiles();
   for (const pendingOnly of [true, false]) {
     for (const session of classificationSessions(db, { now, pendingOnly, projectId })) {
-      const candidates = correctionCandidates(loadSessionEvents(db, session.id));
-      if (candidates.length > 0) return classifyPrompt(candidates);
+      const place = placeOfSession(db, session.id);
+      const candidates = correctionCandidates(loadSessionEvents(db, session.id), fileOfEvent(index, place, tracked), loadedFiles(index, place, place.agent));
+      if (candidates.length > 0) return classifyPrompt(candidates, snippetReader(index, place));
     }
   }
   return null;

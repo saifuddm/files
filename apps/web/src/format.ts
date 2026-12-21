@@ -1,4 +1,4 @@
-import type { Agent, DetectorName, FixKind, FollowupVerdict, ProviderId, Scope, ScopeSummary } from "@tripup/contracts";
+import type { Agent, DetectorName, FileKind, FixKind, FollowupVerdict, ProviderId, Scope, ScopeSummary } from "@tripup/contracts";
 
 export const DETECTOR_LABEL: Record<DetectorName, string> = {
   read_past_end: "Read past end",
@@ -6,9 +6,20 @@ export const DETECTOR_LABEL: Record<DetectorName, string> = {
   reread_loop: "Re-read loop",
   unused_skill: "Unused skill",
   repeated_correction: "Repeated correction",
+  misled_by_file: "Misled by file",
+};
+
+export const FILE_KIND_LABEL: Record<FileKind, string> = {
+  code: "Code",
+  test: "Test",
+  docs: "Docs",
+  config: "Config",
+  instructions: "Instructions",
+  skill: "Skill",
 };
 
 export const FIX_KIND_LABEL: Record<FixKind, string> = {
+  file_edit: "File edit",
   doc_edit: "Doc edit",
   skill_edit: "Skill edit",
   skill_description: "Skill description",

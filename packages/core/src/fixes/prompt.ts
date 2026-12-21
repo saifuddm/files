@@ -14,6 +14,8 @@ const MAX_DOCUMENT_CHARS = 40_000;
 const MAX_TOTAL_CHARS = 120_000;
 
 const LADDER_TEXT: Record<FixKind | "architecture", string> = {
+  file_edit:
+    "file_edit: correct the file the agent read and was misled by (any file: code, test, doc, config): fix a stale or wrong paragraph, a misleading comment, docstring, or example, or a test expectation that encodes the wrong behavior. Never change what code does; propose architecture for that.",
   doc_edit: "doc_edit: edit the instruction document (AGENTS.md, CLAUDE.md) or the referenced document so the agent finds the right thing.",
   skill_edit: "skill_edit: edit the skill's body or its reference files.",
   skill_description: "skill_description: rewrite the skill's front-matter description so agents load it when they should.",
@@ -41,6 +43,11 @@ export function promptContext(db: Db, tripup: TripupDetail): PromptContext {
   const add = (path: string | null | undefined) => {
     if (path && !paths.includes(path)) paths.push(path);
   };
+  // A blamed project file the catalog does not know yet (it joins on the sweep after a fix is generated).
+  if (tripup.detector === "misled_by_file" && !tripup.document && tripup.applicable && tripup.scope.kind === "project") {
+    const project = db.prepare("SELECT root FROM projects WHERE id = ?").get(tripup.scope.projectId) as { root: string } | undefined;
+    if (project) add(join(project.root, tripup.subject));
+  }
   if (tripup.document && !tripup.document.readOnly) {
     add(tripup.document.path);
     if (tripup.document.skillName && basename(tripup.document.path) !== "SKILL.md") add(skillMdOf(db, tripup.document.id));
@@ -80,7 +87,7 @@ function skillMdOf(db: Db, documentId: number): string | null {
 }
 
 /** Bump when fixPrompt changes what it sends: acknowledgements cover one shape. */
-export const FIX_PROMPT_SHAPE = "fix/1";
+export const FIX_PROMPT_SHAPE = "fix/2";
 
 export function fixPrompt(tripup: TripupDetail, { documents, skillFiles }: PromptContext, previous: { kind: FixKind; summary: string | null } | null): string {
   const evidence = tripup.evidence
@@ -92,13 +99,25 @@ export function fixPrompt(tripup: TripupDetail, { documents, skillFiles }: Promp
   const escalation = previous
     ? `\nThe previous fix (${previous.kind}${previous.summary ? `: ${previous.summary}` : ""}) did not work: agents still trip here. Propose a stronger fix, at least the next rung after ${previous.kind} on the ladder.\n`
     : "";
-  return `You fix the instructions coding agents read (AGENTS.md, CLAUDE.md, skills) so agents stop tripping over them. Tripup found this trip-up in this developer's agent session logs.
+  const blames = tripup.blames
+    .map((blame, i) =>
+      [
+        `${i + 1}. ${blame.ts} (${blame.agent})${blame.linesRead ? `, after reading lines ${blame.linesRead}` : ""}`,
+        `   The developer wrote: ${blame.message.replaceAll("\n", " ")}`,
+        `   Rule: ${blame.rule}`,
+        blame.why ? `   What in the file misled the agent: ${blame.why}` : null,
+      ]
+        .filter(Boolean)
+        .join("\n"),
+    )
+    .join("\n");
+  return `You fix the files coding agents read (instructions, skills, docs, code comments, tests, config) so agents stop tripping over them. Tripup found this trip-up in this developer's agent session logs.
 
 Trip-up: ${tripup.title}
 Detector: ${tripup.detector}. ${tripup.explanation}
 Seen in ${tripup.sessions} sessions (${tripup.findings} findings) from ${tripup.firstSeen} to ${tripup.lastSeen}${where ? `; ${where}` : ""}.
 ${tripup.members.length > 0 ? `Members: ${tripup.members.join(", ")}\n` : ""}${skillFiles.length > 0 ? `Files the skill has now:\n${skillFiles.map((path) => `- ${path}`).join("\n")}\n` : ""}
-Evidence (newest first):
+${blames ? `Corrections that blamed this file (newest first):\n${blames}\n\n` : ""}Evidence (newest first):
 ${evidence || "(none: a scope-level finding)"}
 ${escalation}
 Fix ladder, weakest first:
@@ -109,7 +128,7 @@ Current documents:
 ${docs || "(none)"}
 
 Answer with one fix as JSON:
-- kind: the rung you chose (doc_edit, skill_edit, skill_description, remove_reference, hook, or lint_rule).
+- kind: the rung you chose (file_edit, doc_edit, skill_edit, skill_description, remove_reference, hook, or lint_rule).
 - summary: one sentence a developer reads in a list.
 - rationale: why this fixes the trip-up, citing the evidence.
 - changes: the files to change. Use absolute paths exactly as in the <document> tags. For an existing file give edits, each { oldText, newText }, where oldText is copied exactly from the current document and occurs exactly once in it (include enough surrounding text to be unique), and set newContent to null. Only for a new file inside an existing skill directory, give newContent with the whole file and an empty edits list.

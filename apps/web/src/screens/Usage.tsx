@@ -69,7 +69,7 @@ export function UsageScreen({ nav, navigate }: { nav: Nav; navigate: Navigate })
   );
 }
 
-function AgentBar({ byAgent, total, small = false }: { byAgent: DocumentUsage["byAgent"]; total: number; small?: boolean }) {
+export function AgentBar({ byAgent, total, small = false }: { byAgent: DocumentUsage["byAgent"]; total: number; small?: boolean }) {
   const entries = (Object.entries(byAgent) as Array<[Agent, number]>).filter(([, n]) => n > 0);
   return (
     <span className={`flex overflow-hidden rounded-sm bg-grid ${small ? "h-1.5 w-12" : "h-2 w-full"}`} aria-hidden={small}>

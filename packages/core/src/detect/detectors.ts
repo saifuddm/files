@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { isAbsolute, join, normalize, relative } from "node:path";
+import { isAbsolute, join, normalize, relative, sep } from "node:path";
 import type { Agent, DetectorName, ReadEvidence } from "@tripup/contracts";
 import type { CatalogIndex, IndexedDocument, SessionPlace, Skill } from "./catalog-index.ts";
 
@@ -9,15 +9,16 @@ import type { CatalogIndex, IndexedDocument, SessionPlace, Skill } from "./catal
  */
 
 export const DETECTOR_VERSIONS: Record<DetectorName | "touches", number> = {
-  // 3: one touch per tool call and document; edits touch; sessions in deleted worktrees map by inferred root.
-  touches: 3,
+  // 4: file touches (every repository file read or edited), besides document touches.
+  touches: 4,
   read_past_end: 2,
   missing_file: 3,
   reread_loop: 4,
   // 3: members carry userOnly (manual-only skills); a roll-up of only manual-only skills is not applicable.
   unused_skill: 3,
-  // 2: the classify prompt leaves out product and design decisions made while discussing a feature or reviewing code.
-  repeated_correction: 2,
+  // 3: the classify prompt lists the files read before each message and names the one that misled the agent; corrections of mistakes about the codebase count.
+  repeated_correction: 3,
+  misled_by_file: 1,
 };
 
 /** The per-session passes, run together whenever a session is (re)detected. */
@@ -70,6 +71,14 @@ export interface Touch {
   direct: boolean;
 }
 
+/** A read or edit of any file under the session's root (docs/ARCHITECTURE.md, Detectors: file touches). */
+export interface FileTouch {
+  eventId: number;
+  /** Relative to the session's root, so a worktree's file and the main checkout's are one file. */
+  relPath: string;
+  kind: "read" | "edit";
+}
+
 export interface DetectEnv {
   home: string;
   /** realpath when the path exists, else its nearest existing ancestor's realpath with the rest appended. */
@@ -84,9 +93,10 @@ export function tripupKey(detector: DetectorName, scopeProjectId: number | null,
 /** How many times a reread_loop range must be read in one run. */
 export const REREAD_THRESHOLD = 3;
 
-export function detectSession(session: DetectSession, index: CatalogIndex, env: DetectEnv): { touches: Touch[]; findings: FindingDraft[] } {
+export function detectSession(session: DetectSession, index: CatalogIndex, env: DetectEnv): { touches: Touch[]; fileTouches: FileTouch[]; findings: FindingDraft[] } {
   return {
     touches: touchesOf(session, index, env),
+    fileTouches: fileTouchesOf(session, index),
     findings: [...readPastEnd(session, index), ...missingFile(session, index), ...rereadLoop(session, index)],
   };
 }
@@ -260,4 +270,25 @@ function touchesOf(session: DetectSession, index: CatalogIndex, env: DetectEnv):
     }
   }
   return [...touches.values()].map(({ rank: _rank, ...touch }) => touch);
+}
+
+/**
+ * Every file under the session's root the agent read or edited, one touch per (tool call, file):
+ * a command that reads a file twice is one read, and a call that reads and edits it is an edit.
+ * Reads whose result says the file is missing or failed are left out (nothing was read), and so is
+ * anything under `.git`. Searches are left out: their path is usually a directory.
+ */
+function fileTouchesOf(session: DetectSession, index: CatalogIndex): FileTouch[] {
+  if (session.projectId === null || !session.root) return [];
+  const touches = new Map<string, FileTouch>();
+  for (const event of session.events) {
+    if ((event.kind !== "read" && event.kind !== "edit") || !event.path) continue;
+    if (event.kind === "read" && (event.evidence === "missing" || event.evidence === "error")) continue;
+    const relPath = index.relToRoot(event.path, session);
+    if (relPath === null || relPath === ".git" || relPath.startsWith(`.git${sep}`)) continue;
+    const key = `${event.callId === null ? `event:${event.id}` : `call:${event.callId}`}\0${relPath}`;
+    const existing = touches.get(key);
+    if (!existing || (existing.kind === "read" && event.kind === "edit")) touches.set(key, { eventId: event.id, relPath, kind: event.kind });
+  }
+  return [...touches.values()];
 }

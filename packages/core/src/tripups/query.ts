@@ -1,7 +1,8 @@
-import { UNUSED_SKILL_GROUPS, unusedSkillGroupHeading, type Agent, type DetectorName, type EvidenceItem, type ProjectCount, type Scope, type ScopeSummary, type Tripup, type TripupDetail, type TripupDocument } from "@tripup/contracts";
+import { fileKind, UNUSED_SKILL_GROUPS, unusedSkillGroupHeading, type Agent, type Blame, type DetectorName, type EvidenceItem, type ProjectCount, type Scope, type ScopeSummary, type Tripup, type TripupDetail, type TripupDocument } from "@tripup/contracts";
 import type { Db } from "../db/open.ts";
-import { basename } from "node:path";
-import { readTextOrNull } from "../fs.ts";
+import { basename, join } from "node:path";
+import { readTextOrNull, statOrNull } from "../fs.ts";
+import { isBlamablePath } from "../detect/blamable.ts";
 import { missingLinks } from "./missing-links.ts";
 import { ruleTokens } from "../detect/corrections.ts";
 import { UNUSED_SKILL_WINDOW_DAYS, UNUSED_SKILLS_SUBJECT, type UnusedSkillMember } from "../detect/unused-skill.ts";
@@ -24,7 +25,9 @@ const EXPLANATIONS: Record<DetectorName, string> = {
   unused_skill:
     "These skills were installed for the whole window and no session in their scope loaded them, ran them, or read a file in them, although enough sessions ran there to expect it. Their descriptions may not match how you ask for them.",
   repeated_correction:
-    "You corrected agents with the same rule in two or more sessions. The rule is not in what the agents load, or it is there and not followed.",
+    "You corrected agents with the same rule in two or more sessions, and no file they read was to blame. The rule is not in what the agents load, or it is there and not followed.",
+  misled_by_file:
+    "You corrected agents right after they read this file, and the mistake traces back to it: something in it is wrong, stale, ambiguous, or misleading, and the agent followed it. Correcting the file (a stale paragraph, a misleading comment, name, or example, a wrong test expectation) stops the next agent from making the same mistake.",
 };
 
 export function scopeFilter(scope: Scope | null, column = "f.scope_project_id"): { sql: string; params: Array<number> } {
@@ -62,9 +65,13 @@ export function listTripups(db: Db, scope: Scope | null, key: string | null = nu
   if (rows.length === 0) return [];
   const documents = documentsById(db, rows.map((row) => row.document_id).filter((id): id is number => id !== null));
   const projects = projectBreakdown(db, key);
+  const projectFile = projectFileLookup(db);
   return rows.map((row) => {
-    const document = row.document_id === null ? null : (documents.get(row.document_id) ?? null);
-    const applicable = row.applicable === 1 && !(document?.readOnly ?? false);
+    const misled = row.detector === "misled_by_file";
+    // A blamed project file is resolved now: it joins the catalog only when a fix is generated, and it may change or go away.
+    const file = misled && row.scope_project_id !== null ? projectFile(row.scope_project_id, row.subject) : null;
+    const document = file ? file.document : row.document_id === null ? null : (documents.get(row.document_id) ?? null);
+    const applicable = file ? file.exists && !(document?.readOnly ?? false) : row.applicable === 1 && !(document?.readOnly ?? false);
     // A scope's own roll-up is only unfixable when every member is manual-only; anything else unfixable is read-only.
     const ownRollup = row.detector === "unused_skill" && row.subject === UNUSED_SKILLS_SUBJECT;
     return {
@@ -80,8 +87,9 @@ export function listTripups(db: Db, scope: Scope | null, key: string | null = nu
       lastSeen: row.last_seen,
       agents: row.agents ? (row.agents.split(",").sort() as Agent[]) : [],
       applicable,
-      noFixReason: applicable ? null : ownRollup ? "manual_only" : "read_only",
+      noFixReason: applicable ? null : ownRollup ? "manual_only" : file && !file.exists ? "not_found" : "read_only",
       projects: projects.get(row.tripup_key) ?? [],
+      fileKind: misled ? fileKind(row.scope_project_id === null ? (document ? `~/${document.relPath}` : row.subject) : row.subject) : null,
     };
   });
 }
@@ -112,7 +120,68 @@ export function getTripup(db: Db, key: string): TripupDetail | null {
     members,
     manualOnlyMembers,
     fixPerMember: ownRollup && tripup.applicable && manualOnlyMembers.length < members.length,
+    blames:
+      tripup.detector === "misled_by_file"
+        ? tripup.scope.kind === "project"
+          ? blames(db, "s.project_id = ? AND c.source_rel = ?", [tripup.scope.projectId, tripup.subject])
+          : blames(db, "gd.path = ?", [tripup.subject])
+        : tripup.detector === "repeated_correction" && eventIds.length > 0
+          ? blames(db, `e.id IN (${eventIds.map(() => "?").join(",")}) AND (c.source_rel IS NOT NULL OR gd.id IS NOT NULL)`, eventIds)
+          : [],
   };
+}
+
+/**
+ * A blamed project file as it is now: its catalog document (present once a fix was generated for it),
+ * and whether it exists in the project's main checkout as a blamable file, so a fix can change it.
+ */
+function projectFileLookup(db: Db): (projectId: number, relPath: string) => { document: TripupDocument | null; exists: boolean } {
+  const roots = new Map((db.prepare("SELECT id, root FROM projects").all() as Array<{ id: number; root: string }>).map((p) => [p.id, p.root]));
+  const find = db.prepare("SELECT id, path, rel_path, skill_name, read_only FROM documents WHERE scope = 'project' AND project_id = ? AND rel_path = ? AND gone_at IS NULL");
+  return (projectId, relPath) => {
+    const row = find.get(projectId, relPath) as { id: number; path: string; rel_path: string; skill_name: string | null; read_only: number } | undefined;
+    const document = row ? { id: row.id, path: row.path, relPath: row.rel_path, skillName: row.skill_name, readOnly: row.read_only === 1 } : null;
+    const root = roots.get(projectId);
+    const exists = root !== undefined && isBlamablePath(relPath) && (statOrNull(join(root, relPath))?.isFile() ?? false);
+    return { document, exists };
+  };
+}
+
+const MAX_BLAMES = 20;
+
+/** Corrections that blamed a file, newest first; `where` filters over c (corrections), s (sessions), e (the message event), gd (a blamed global document). */
+function blames(db: Db, where: string, params: Array<string | number>): Blame[] {
+  const rows = db
+    .prepare(
+      `SELECT s.id AS session_id, s.agent, e.ts, e.data, c.rule, c.source_why, c.source_lines, c.source_quote, c.source_rel, gd.rel_path AS global_rel
+       FROM corrections c
+       JOIN sessions s ON s.id = c.session_id JOIN events e ON e.dedupe_key = c.message_key
+       LEFT JOIN documents gd ON gd.id = c.source_document_id
+       WHERE ${where} ORDER BY e.ts DESC LIMIT ${MAX_BLAMES}`,
+    )
+    .all(...params) as Array<{
+    session_id: number;
+    agent: Agent;
+    ts: string;
+    data: string;
+    rule: string;
+    source_why: string | null;
+    source_lines: string | null;
+    source_quote: string | null;
+    source_rel: string | null;
+    global_rel: string | null;
+  }>;
+  return rows.map((row) => ({
+    file: row.source_rel ?? `~/${row.global_rel}`,
+    sessionId: row.session_id,
+    agent: row.agent,
+    ts: row.ts,
+    rule: row.rule,
+    why: row.source_why ?? "",
+    message: String((JSON.parse(row.data) as { text?: unknown }).text ?? "").slice(0, 400),
+    linesRead: row.source_lines,
+    quote: row.source_quote,
+  }));
 }
 
 /** A scope's own unused skills, in two groups: agents could load these but didn't (fixable), and manual-only (no fix). */

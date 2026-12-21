@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { parseScopeKey, SweepStats, type CoreEvent, type CoreInfo, type CoreStatus, type ProviderId, type Scope } from "@tripup/contracts";
+import { parseScopeKey, SweepStats, type CoreEvent, type CoreInfo, type CoreStatus, type FileKind, type ProviderId, type Scope } from "@tripup/contracts";
 import { openDatabase, type Db } from "./db/open.ts";
 import { CoreError } from "./errors.ts";
 import { FixService } from "./fixes/service.ts";
@@ -15,6 +15,7 @@ import { createApiServer, DEFAULT_ALLOWED_ORIGINS, type Handlers } from "./serve
 import { SettingsStore } from "./settings.ts";
 import { getTripup, listScopes, listTripups } from "./tripups/query.ts";
 import { documentUsage } from "./tripups/usage.ts";
+import { fileUsage } from "./tripups/files.ts";
 
 export const CORE_VERSION = "0.2.0";
 
@@ -114,6 +115,11 @@ export async function startCore(paths: CorePaths, options: CoreOptions = {}): Pr
       tripups: ({ query }) => listTripups(db, scopeParam(query.scope)),
       tripup: ({ params }) => getTripup(db, params.key!) ?? notFound(`no trip-up ${params.key}`),
       usage: ({ query }) => documentUsage(db, scopeParam(query.scope)),
+      files: ({ query }) => {
+        const scope = scopeParam(query.scope);
+        if (scope?.kind !== "project") throw new CoreError("bad_request", "files needs a project scope: project:<id>");
+        return fileUsage(db, scope.projectId, (query.kind as FileKind | undefined) ?? null);
+      },
       fixPrompt: ({ params, query }) => fixes.fixPromptPreview(params.key!, query.escalateFrom ? Number(query.escalateFrom) : null, query.member ?? null),
       detectPrompt: ({ query }) => fixes.detectPromptPreview(query.scope ?? ""),
       detectStatus: () => fixes.detectStatus(),

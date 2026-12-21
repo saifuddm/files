@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { isAbsolute, normalize, relative } from "node:path";
+import { isAbsolute, join, normalize, relative } from "node:path";
 import { APPLICABLE_FIX_KINDS, type FixChange, type FixProposalOutput, type FixProviderOutput, type Scope } from "@tripup/contracts";
 import type { Db } from "../db/open.ts";
+import { isBlamablePath } from "../detect/blamable.ts";
 import { realpathOfMaybeMissing, realpathOrNull } from "../fs.ts";
 
 /**
@@ -74,7 +75,29 @@ interface ScopeDocument {
   skillDir: string | null;
 }
 
+/**
+ * The files a fix in this scope may change: its writable catalog documents, and in a project the
+ * files misled_by_file fixes were generated for (they join the catalog on the sweep after, so a fix
+ * can be planned before the catalog knows them). Such a file must be blamable and resolve inside the
+ * project.
+ */
 function scopeDocuments(db: Db, scope: Scope): ScopeDocument[] {
+  const blamed = scope.kind === "global" ? [] : blamedFiles(db, scope.projectId);
+  return [...catalogDocuments(db, scope), ...blamed];
+}
+
+function blamedFiles(db: Db, projectId: number): ScopeDocument[] {
+  const project = db.prepare("SELECT root FROM projects WHERE id = ?").get(projectId) as { root: string } | undefined;
+  const root = project ? realpathOrNull(project.root) : null;
+  if (!root) return [];
+  const subjects = db.prepare("SELECT DISTINCT subject FROM fix_proposals WHERE detector = 'misled_by_file' AND scope_project_id = ?").all(projectId) as Array<{ subject: string }>;
+  return subjects.flatMap(({ subject }) => {
+    const real = isBlamablePath(subject) ? realpathOrNull(join(root, subject)) : null;
+    return real && inside(real, root) ? [{ path: real, readOnly: false, skillDir: null }] : [];
+  });
+}
+
+function catalogDocuments(db: Db, scope: Scope): ScopeDocument[] {
   const rows = db
     .prepare(
       scope.kind === "global"
@@ -127,7 +150,7 @@ export function planChanges(db: Db, scope: Scope, output: FixProposalOutput): Pl
     if ("edits" in change) {
       if (!real) throw new FixRejected(`${change.path}: does not exist; whole content is only for new files`);
       const doc = byPath.get(real);
-      if (!doc) throw new FixRejected(`${change.path}: not a catalog document in this trip-up's scope`);
+      if (!doc) throw new FixRejected(`${change.path}: not a file a fix may change in this trip-up's scope`);
       if (doc.readOnly) throw new FixRejected(`${change.path}: read-only (plugin cache or synced skill); it is never changed`);
       const before = readFileSync(real);
       const after = Buffer.from(applyEdits(change.path, decodeUtf8(change.path, before), change.edits), "utf8");

@@ -34,7 +34,7 @@ describe("bundled CLI", () => {
     const client = new Client({ name: "test", version: "1.0.0" });
     await client.connect(new StdioClientTransport({ command: process.execPath, args: [bin, "mcp"], env, stderr: "pipe" }));
     try {
-      expect((await client.listTools()).tools).toHaveLength(7);
+      expect((await client.listTools()).tools).toHaveLength(8);
       const result = await client.callTool({ name: "list_tripups", arguments: {} });
       expect(JSON.parse((result.content as Array<{ text: string }>)[0]!.text)).toMatchObject({ total: 1 });
     } finally {

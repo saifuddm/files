@@ -57,13 +57,13 @@ describe("fix targets", () => {
     const { root, files, skillDir, plan } = setup();
     const edit = (path: string) => [{ path, edits: [{ oldText: "#", newText: "##" }] }];
     expect(plan(edit(files.skill))[0]).toMatchObject({ path: files.skill, newFile: false, baseHash: sha256(readFileSync(files.skill)) });
-    expect(() => plan(edit(files.outside))).toThrow(/not a catalog document/);
+    expect(() => plan(edit(files.outside))).toThrow(/not a file a fix may change/);
     expect(() => plan(edit(files.plugin))).toThrow(/read-only/);
     expect(() => plan(edit("references/api.md"))).toThrow(/must be absolute/);
     // `..` segments and symlinks resolve before the check.
-    expect(() => plan(edit(join(skillDir, "..", "..", "..", "notes.md")))).toThrow(/not a catalog document/);
+    expect(() => plan(edit(join(skillDir, "..", "..", "..", "notes.md")))).toThrow(/not a file a fix may change/);
     symlinkSync(files.outside, join(skillDir, "link.md"));
-    expect(() => plan(edit(join(skillDir, "link.md")))).toThrow(/not a catalog document/);
+    expect(() => plan(edit(join(skillDir, "link.md")))).toThrow(/not a file a fix may change/);
     expect(plan(edit(join(skillDir, "references", "..", "SKILL.md")))[0]!.path).toBe(files.skill);
     expect(() => plan([...edit(files.skill), ...edit(files.skill)])).toThrow(/changed twice/);
     expect(() => plan([{ path: files.skill, edits: [{ oldText: "Use the API.", newText: "x" }] }])).toThrow(/matches more than once/);
@@ -311,7 +311,7 @@ describe("fix journal", () => {
     const before = readFileSync(files.skill, "utf8");
     service().apply(id);
     // As if the core stopped after writing SKILL.md only, and the user then edited api.md... by hand.
-    db.exec("UPDATE fix_journal SET state = 'pending', apply_id = NULL; DELETE FROM applies; UPDATE fix_proposals SET status = 'ready'");
+    db.exec("UPDATE fix_journal SET state = 'pending', apply_id = NULL; DELETE FROM fix_versions; DELETE FROM applies; UPDATE fix_proposals SET status = 'ready'");
     writeFileSync(files.ref, "edited by hand\n");
     service().reconcile();
     expect(readFileSync(files.skill, "utf8")).toBe(before);
@@ -360,6 +360,8 @@ describe("fix prompt", () => {
       members: [join(skillDir, "references", "limits.md")],
       manualOnlyMembers: [],
       fixPerMember: false,
+      fileKind: null,
+      blames: [],
     };
     const context = promptContext(db, tripup);
     expect(context.documents.map((d) => d.path)).toEqual([files.skill]);

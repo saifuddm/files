@@ -1,4 +1,4 @@
-import { documentLabel, fixableMembers, scopeKey, unusedSkillGroups, type CoreStatus, type DocumentUsage, type FixProposal, type Followup, type FollowupDetail, type ScopeSummary, type SweepStats, type Tripup, type TripupDetail } from "@tripup/contracts";
+import { documentLabel, fixableMembers, scopeKey, unusedSkillGroups, type CoreStatus, type DocumentUsage, type FileUsage, type FixProposal, type Followup, type FollowupDetail, type ScopeSummary, type SweepStats, type Tripup, type TripupDetail } from "@tripup/contracts";
 import { ago, shortKey, table, tildify, truncate } from "./format.ts";
 
 /** Human output for each kind of API data. `--json` prints the data itself. */
@@ -45,7 +45,7 @@ export function scopesText(scopes: ScopeSummary[]): string {
 }
 
 /** The FIX column for a trip-up with no fix: why not. */
-const NO_FIX = { read_only: "read-only", manual_only: "manual" } as const;
+const NO_FIX = { read_only: "read-only", manual_only: "manual", not_found: "no file" } as const;
 
 export function tripupsText(tripups: Tripup[], labels: Labels): string {
   if (tripups.length === 0) return "No trip-ups.";
@@ -70,9 +70,9 @@ const shellWord = (word: string) => (/^[\w@%+=:,./~-]+$/.test(word) ? word : `'$
 /** How to fix a trip-up from the CLI: a roll-up of skills is fixed one member at a time. */
 function fixHint(t: TripupDetail): string {
   if (!t.applicable) {
-    return t.noFixReason === "manual_only"
-      ? "Fix: none (every skill here is manual-only; agents never load them on their own)"
-      : "Fix: none (read-only documents or a plugin roll-up)";
+    if (t.noFixReason === "manual_only") return "Fix: none (every skill here is manual-only; agents never load them on their own)";
+    if (t.noFixReason === "not_found") return "Fix: none yet (the file is not in the project's main checkout, or the next scan has not read it)";
+    return "Fix: none (read-only documents or a plugin roll-up)";
   }
   const command = `tripup fix generate ${shortKey(t.key)}`;
   const first = fixableMembers(t)[0];
@@ -88,7 +88,8 @@ export function tripupText(t: TripupDetail, labels: Labels): string {
     `key ${t.key} · ${t.detector} · scope ${label(labels, scopeKey(t.scope))} (${scopeKey(t.scope)})`,
     `${plural(t.sessions, "session")}, ${plural(t.findings, "finding")} · first ${ago(t.firstSeen)}, last ${ago(t.lastSeen)} · agents ${t.agents.join(", ") || "-"}`,
   ];
-  if (t.document) lines.push(`Document: ${tildify(t.document.path)}${t.document.readOnly ? " (read-only)" : ""}`);
+  if (t.document) lines.push(`${t.fileKind ? `File (${t.fileKind})` : "Document"}: ${tildify(t.document.path)}${t.document.readOnly ? " (read-only)" : ""}`);
+  else if (t.fileKind) lines.push(`File (${t.fileKind}): ${tildify(t.subject)}`);
   lines.push(fixHint(t));
   lines.push("", t.explanation);
   const projects = t.projects.filter((p) => p.sessions > 0 || p.findings > 0);
@@ -103,7 +104,16 @@ export function tripupText(t: TripupDetail, labels: Labels): string {
   if (t.ruleLoadedIn.length > 0) {
     lines.push("", "Rule already loaded from:", ...t.ruleLoadedIn.map((r) => `  ${tildify(r.path)}:${r.line}  ${truncate(r.text, 100)}`));
   }
-  if (t.evidence.length > 0) {
+  if (t.blames.length > 0) {
+    lines.push("", "Corrections that blamed this file (newest first):");
+    for (const b of t.blames) {
+      lines.push(`  ${ago(b.ts)} · ${b.agent} · session ${b.sessionId}${b.linesRead ? ` · read lines ${b.linesRead}` : ""}`);
+      lines.push(`      you wrote: ${truncate(b.message.replaceAll("\n", " "), 140)}`);
+      if (b.why) lines.push(`      misled by: ${truncate(b.why, 140)}`);
+      lines.push(`      rule: ${truncate(b.rule, 140)}`);
+    }
+  }
+  if (t.evidence.length > 0 && t.blames.length === 0) {
     lines.push("", "Evidence (newest first):");
     for (const e of t.evidence) {
       lines.push(`  ${ago(e.ts)} · ${e.agent} · session ${e.sessionId}: ${truncate(e.action, 140)}`);
@@ -125,6 +135,24 @@ export function usageText(usage: DocumentUsage[], labels: Labels): string {
       Object.entries(u.byAgent).map(([agent, n]) => `${agent} ${n}`).join(", ") || "-",
       truncate(label(labels, scopeKey(u.document.scope)), 20),
       documentLabel(u.document),
+    ]),
+  );
+}
+
+export function filesText(files: FileUsage[]): string {
+  if (files.length === 0) return "No files: agents have not read or edited files in this project yet.";
+  return table(
+    ["BLAMED", "TOUCHES", "READS", "EDITS", "SESSIONS", "LAST", "BY AGENT", "KIND", "FILE"],
+    files.map((f) => [
+      f.blamed || "-",
+      f.touches,
+      f.reads,
+      f.edits,
+      f.sessions,
+      ago(f.lastTouched),
+      Object.entries(f.byAgent).map(([agent, n]) => `${agent} ${n}`).join(", ") || "-",
+      f.kind,
+      f.tripupKey ? `${f.relPath}  (trip-up ${shortKey(f.tripupKey)})` : f.relPath,
     ]),
   );
 }

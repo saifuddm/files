@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { Agent } from "./sources.ts";
+import { FileKind } from "./catalog.ts";
 import { Scope } from "./scopes.ts";
 
 export const DetectorName = z.enum([
@@ -8,6 +9,7 @@ export const DetectorName = z.enum([
   "reread_loop",
   "unused_skill",
   "repeated_correction",
+  "misled_by_file",
 ]);
 export type DetectorName = z.infer<typeof DetectorName>;
 
@@ -44,7 +46,7 @@ export const ProjectCount = z.object({
 export type ProjectCount = z.infer<typeof ProjectCount>;
 
 /** Why a trip-up has no fix: see Tripup.noFixReason. */
-export const NoFixReason = z.enum(["read_only", "manual_only"]);
+export const NoFixReason = z.enum(["read_only", "manual_only", "not_found"]);
 export type NoFixReason = z.infer<typeof NoFixReason>;
 
 /** Trip-ups group findings by (detector, scope, subject); every aggregate is computed by query. */
@@ -67,13 +69,37 @@ export const Tripup = z.object({
   /**
    * Why a trip-up has no fix (null when applicable): `read_only`, its document or skills are read-only to
    * Tripup (plugin caches, skills synced from claude.ai, Codex system skills); `manual_only`, a roll-up of
-   * the user's own skills where every skill is manual-only (`disable-model-invocation: true`).
+   * the user's own skills where every skill is manual-only (`disable-model-invocation: true`); `not_found`, a
+   * misled_by_file trip-up whose file is not in the project's main checkout (deleted, renamed, only in a
+   * worktree) or not read by a scan yet.
    */
   noFixReason: NoFixReason.nullable(),
   /** Global trip-ups: where it happens, by project. Project trip-ups: one entry. */
   projects: z.array(ProjectCount),
+  /** misled_by_file: the kind of the blamed file (code, test, docs, …); null for other detectors. */
+  fileKind: FileKind.nullable(),
 });
 export type Tripup = z.infer<typeof Tripup>;
+
+/** A correction that blamed a file, with what the agent read and why it misled it. */
+export const Blame = z.object({
+  /** The blamed file: project-relative, or `~/…` for a global document. */
+  file: z.string(),
+  sessionId: z.number().int(),
+  agent: Agent,
+  ts: z.string(),
+  /** The rule the classifier wrote for the correction. */
+  rule: z.string(),
+  /** Why the classifier blames this file. */
+  why: z.string(),
+  /** What the user typed (first 400 characters). */
+  message: z.string(),
+  /** The lines the agent read, as "12-40"; "loaded" for an instruction file loaded at session start; null for the whole file. */
+  linesRead: z.string().nullable(),
+  /** The text in the file that misled the agent, as the classifier quoted it from the file. */
+  quote: z.string().nullable(),
+});
+export type Blame = z.infer<typeof Blame>;
 
 /** One piece of evidence: an event and what the log shows about it. */
 export const EvidenceItem = z.object({
@@ -116,6 +142,8 @@ export const TripupDetail = Tripup.extend({
    * roll-ups of writable skills with at least one member that is not manual-only; see fixableMembers).
    */
   fixPerMember: z.boolean(),
+  /** misled_by_file: the corrections that blamed the file; repeated_correction: its corrections that blamed a file. Newest first, up to 20. */
+  blames: z.array(Blame),
 });
 export type TripupDetail = z.infer<typeof TripupDetail>;
 
@@ -196,3 +224,22 @@ export type DocumentUsage = z.infer<typeof DocumentUsage>;
 export function documentLabel(document: { scope: Scope; relPath: string }): string {
   return document.scope.kind === "global" ? `~/${document.relPath}` : document.relPath;
 }
+
+/** Files: one repository file agents read or edited (file_touches), with the corrections that blamed it. */
+export const FileUsage = z.object({
+  /** Relative to the project root. */
+  relPath: z.string(),
+  kind: FileKind,
+  /** Touches (one per tool call): reads + edits. */
+  touches: z.number().int(),
+  reads: z.number().int(),
+  edits: z.number().int(),
+  sessions: z.number().int(),
+  lastTouched: z.string(),
+  byAgent: z.partialRecord(Agent, z.number().int()),
+  /** Corrections whose classifier named this file as what misled the agent. */
+  blamed: z.number().int(),
+  /** The misled_by_file trip-up for this file, when there is one. */
+  tripupKey: z.string().nullable(),
+});
+export type FileUsage = z.infer<typeof FileUsage>;

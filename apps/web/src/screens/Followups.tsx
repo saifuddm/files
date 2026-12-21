@@ -76,6 +76,10 @@ function FollowupDetailPane({ id, navigate }: { id: number; navigate: Navigate }
 export function verdictSentence(f: Followup): string {
   const { baselineEligible: be, baselineTripped: bt, eligible: n, tripped: k, inScope } = f.counts;
   const before = `against ${bt} of ${be} before`;
+  if (f.verdict === null && f.detector === "misled_by_file") {
+    if (n === 0) return inScope > 0 ? `No session that read the file has the fix yet: commit and merge it. ${plural(inScope, "session")} ran in this scope since.` : "No session has read the file since the fix.";
+    return `Corrected again after reading the file in ${f.recurrences ?? 0} of ${plural(n, "session")} that had the fix, against ${bt} of ${be} before.`;
+  }
   if (f.verdict === null) return `${plural(f.recurrences ?? 0, "session")} repeated the correction since the fix.`;
   switch (f.verdict) {
     case "not_merged":

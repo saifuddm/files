@@ -80,6 +80,8 @@ export function FixPanel({
         <p className="m-0 max-w-[64ch] text-xs text-pretty text-muted-fg">
           {tripup.noFixReason === "manual_only"
             ? "Every skill here is manual-only: agents never load them on their own, so there is nothing to fix. Remove the ones you don't use."
+            : tripup.noFixReason === "not_found"
+            ? "This file is not in the project's main checkout as a text file Tripup may change: it was deleted or renamed, or it exists only in a worktree. Fix it there by hand."
             : tripup.document === null
             ? "These skills come from a plugin or synced from claude.ai, which Tripup never edits. Turn the plugin off or remove the skills you don't use."
             : "This document is read-only to Tripup (a plugin cache or a synced skill), so there is no fix to apply here."}

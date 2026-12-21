@@ -7,7 +7,7 @@ import { createMcpServer } from "../src/mcp.ts";
 import type { Context } from "../src/context.ts";
 import { fakeProviders, fixture, gitRepo, tempDir, write } from "../../../packages/core/test/helpers.ts";
 
-const TOOLS = ["get_fix", "get_tripup", "list_followups", "list_scopes", "list_tripups", "propose_fix", "skill_usage"];
+const TOOLS = ["file_usage", "get_fix", "get_tripup", "list_followups", "list_scopes", "list_tripups", "propose_fix", "skill_usage"];
 
 describe("tripup mcp", () => {
   it("lists its tools with input schemas and answers list_tripups and get_tripup from a core on a temp data dir", async () => {

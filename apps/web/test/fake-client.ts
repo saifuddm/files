@@ -1,5 +1,5 @@
 import { vi } from "vitest";
-import type { ApiClient, DocumentUsage, FixProposal, Followup, FollowupDetail, PromptPreview, ScopeSummary, Settings, Tripup, TripupDetail } from "@tripup/contracts";
+import type { ApiClient, DocumentUsage, FileUsage, FixProposal, Followup, FollowupDetail, PromptPreview, ScopeSummary, Settings, Tripup, TripupDetail } from "@tripup/contracts";
 
 /** Fixtures shaped like the core's real responses. */
 
@@ -22,6 +22,7 @@ export const globalTripup: TripupDetail = {
   agents: ["claude", "codex"],
   applicable: true,
   noFixReason: null,
+  fileKind: null,
   projects: [
     { projectId: 1, name: "Backbone", sessions: 22, findings: 23 },
     { projectId: 2, name: "appear-automations", sessions: 6, findings: 7 },
@@ -46,6 +47,7 @@ export const globalTripup: TripupDetail = {
   members: [],
   manualOnlyMembers: [],
   fixPerMember: false,
+  blames: [],
 };
 
 export const readOnlyTripup: TripupDetail = {
@@ -64,7 +66,7 @@ export const readOnlyTripup: TripupDetail = {
 };
 
 export const summary = (detail: TripupDetail): Tripup => {
-  const { explanation: _e, evidence: _v, ruleLoadedIn: _r, members: _m, manualOnlyMembers: _mo, fixPerMember: _f, ...rest } = detail;
+  const { explanation: _e, evidence: _v, ruleLoadedIn: _r, members: _m, manualOnlyMembers: _mo, fixPerMember: _f, blames: _b, ...rest } = detail;
   return rest;
 };
 
@@ -197,6 +199,7 @@ export function fakeClient(overrides: Partial<Record<keyof ApiClient, unknown>> 
     tripups: vi.fn(async () => [summary(globalTripup)]),
     tripup: vi.fn(async (key: string) => (key === readOnlyTripup.key ? readOnlyTripup : globalTripup)),
     usage: vi.fn(async () => []),
+    files: vi.fn(async () => [] as FileUsage[]),
     fixPrompt: vi.fn(async () => preview),
     detectPrompt: vi.fn(async (scope: string) => ({ ...preview, role: "detect" as const, scope: { kind: "project" as const, projectId: Number(scope.split(":")[1]) }, prompt: "Classify these messages…", shape: "detect-v1" })),
     detectStatus: vi.fn(async () => ({ provider: null, local: false, waiting: [] as string[] })),

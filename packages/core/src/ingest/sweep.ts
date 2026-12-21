@@ -225,8 +225,15 @@ export class Sweeper {
       return plan.changed.length + plan.gone.length === 0 ? 0 : transaction(this.db, () => this.catalog.applyScope(plan));
     };
     let changed = sync("global", null, discoverGlobalDocuments(this.home));
+    // A blamed file joins its project's catalog once a fix is generated for it, so follow-up can see which sessions had the fix.
+    const repoFiles = this.db.prepare(
+      `SELECT rel_path FROM documents WHERE project_id = ? AND kind = 'repo_file'
+       UNION SELECT subject FROM fix_proposals WHERE detector = 'misled_by_file' AND scope_project_id = ?`,
+    );
     for (const project of this.projectRoots()) {
-      if (existsSync(project.root)) changed += sync("project", project.id, discoverProjectDocuments(project.root));
+      if (!existsSync(project.root)) continue;
+      const paths = (repoFiles.all(project.id, project.id) as Array<{ rel_path: string }>).map((row) => row.rel_path);
+      changed += sync("project", project.id, discoverProjectDocuments(project.root, paths));
     }
     return changed;
   }

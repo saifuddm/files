@@ -7,6 +7,7 @@ import { statOrNull } from "../fs.ts";
 import { lineCount } from "../text.ts";
 import { discoverProjectDocuments, MAX_DOCUMENT_BYTES, type CatalogFile } from "./discover.ts";
 import { isUserOnlySkill, markdownSections } from "./markdown.ts";
+import { hasKeeps, type AppliedFile } from "../fixes/apply.ts";
 
 /**
  * Catalog SQL: documents, versions by content hash, observed content transitions, sections, and
@@ -30,6 +31,8 @@ export interface DocumentContent {
   userOnly: boolean;
   /** When this content was read: the observation time of the transition. */
   observedAt: string;
+  /** The content as text, to check whether a new version still has an applied fix. */
+  text: string;
 }
 
 type Content = DocumentContent | "too_large";
@@ -53,6 +56,7 @@ export function readDocumentContent(path: string): Content | null {
     sections: extname(path).toLowerCase() === ".md" ? markdownSections(text) : null,
     userOnly: basename(path) === "SKILL.md" && isUserOnlySkill(text),
     observedAt: new Date().toISOString(),
+    text,
   };
 }
 
@@ -110,6 +114,9 @@ export class CatalogStore {
         "INSERT INTO session_documents (session_id, document_id, hash, captured_at) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
       ),
       markCaptured: db.prepare("UPDATE sessions SET documents_captured_at = ? WHERE id = ?"),
+      activeApplies: db.prepare("SELECT id, files FROM applies WHERE reverted_at IS NULL"),
+      insertFixVersion: db.prepare("INSERT OR IGNORE INTO fix_versions (apply_id, path, hash) VALUES (?, ?, ?)"),
+      docPath: db.prepare("SELECT path FROM documents WHERE id = ?"),
     };
   }
 
@@ -169,17 +176,33 @@ export class CatalogStore {
     return changed;
   }
 
-  /** Stores the version (line count, sections) if new; returns its hash. */
+  /**
+   * Stores the version (line count, sections) if new; returns its hash. A new version of a file an
+   * applied fix wrote that still holds the fix is recorded in fix_versions, so a session that saw it
+   * had the fix (docs/ARCHITECTURE.md, Follow-up).
+   */
   private recordVersion(documentId: number, content: DocumentContent): string {
     const version = this.statements.insertVersion.get(documentId, content.hash, content.lineCount, content.byteSize, content.observedAt) as
       | { id: number }
       | undefined;
+    if (version) this.recordFixVersions(documentId, content);
     if (version && content.sections) {
       for (const section of content.sections) {
         this.statements.insertSection.run(version.id, section.idx, section.level, section.title, section.startLine, section.endLine);
       }
     }
     return content.hash;
+  }
+
+  private recordFixVersions(documentId: number, content: DocumentContent) {
+    const applies = this.statements.activeApplies.all() as Array<{ id: number; files: string }>;
+    if (applies.length === 0) return;
+    const path = (this.statements.docPath.get(documentId) as { path: string } | undefined)?.path;
+    for (const apply of applies) {
+      for (const file of JSON.parse(apply.files) as AppliedFile[]) {
+        if (file.path === path && file.keeps && hasKeeps(content.text, file.keeps)) this.statements.insertFixVersion.run(apply.id, file.path, content.hash);
+      }
+    }
   }
 
   /**

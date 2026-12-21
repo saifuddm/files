@@ -1,5 +1,6 @@
 import type { Agent, DetectorName, FixKind, Followup, FollowupDetail, FollowupSession, Scope } from "@tripup/contracts";
 import type { Db } from "../db/open.ts";
+import { DETECTOR_VERSIONS } from "../detect/detectors.ts";
 import { IDLE_MS } from "../detect/run.ts";
 import type { AppliedFile } from "../fixes/apply.ts";
 import { nextRung } from "../fixes/prompt.ts";
@@ -18,6 +19,7 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 
 interface ApplyRow {
   proposal_id: number;
+  apply_id: number;
   tripup_key: string;
   detector: DetectorName;
   scope_project_id: number | null;
@@ -56,7 +58,7 @@ function applies(db: Db, scope: Scope | null, proposalId: number | null): ApplyR
   const filter = scopeFilter(scope, "p.scope_project_id");
   return db
     .prepare(
-      `SELECT p.id AS proposal_id, p.tripup_key, p.detector, p.scope_project_id, p.subject, p.kind, p.summary, a.applied_at, a.reverted_at, a.files,
+      `SELECT p.id AS proposal_id, a.id AS apply_id, p.tripup_key, p.detector, p.scope_project_id, p.subject, p.kind, p.summary, a.applied_at, a.reverted_at, a.files,
          coalesce(p.document_id, (SELECT f.document_id FROM findings f WHERE f.tripup_key = p.tripup_key AND f.document_id IS NOT NULL LIMIT 1)) AS document_id,
          coalesce(p.title, (SELECT max(f.title) FROM findings f WHERE f.tripup_key = p.tripup_key)) AS title
        FROM fix_proposals p JOIN applies a ON a.id = (SELECT max(id) FROM applies WHERE proposal_id = p.id)
@@ -80,6 +82,16 @@ function eligibleSql(detector: DetectorName): string {
     case "repeated_correction":
       // Every session in the scope; the rule's own predicate is not modeled, so there is no verdict.
       return "1";
+    case "misled_by_file":
+      // The session read the file (a project file by its path: file touches cover sessions from before
+      // the file was blamed; a global document by its touches), and could have been corrected: it has
+      // no typed user message, or its corrections were classified with the current classifier.
+      return `((CASE WHEN :project IS NULL
+                THEN EXISTS (SELECT 1 FROM document_touches t JOIN events e ON e.id = t.event_id WHERE t.session_id = s.id AND t.document_id = :doc AND e.kind = 'read')
+                ELSE EXISTS (SELECT 1 FROM file_touches ft WHERE ft.session_id = s.id AND ft.project_id = :project AND ft.rel_path = :subject AND ft.kind = 'read') END)
+              AND (NOT EXISTS (SELECT 1 FROM events um WHERE um.session_id = s.id AND um.kind = 'user_message')
+                   OR EXISTS (SELECT 1 FROM session_detections d WHERE d.session_id = s.id AND d.detector = 'repeated_correction'
+                              AND d.version = ${DETECTOR_VERSIONS.repeated_correction} AND d.error IS NULL AND d.last_event_at = s.last_event_at)))`;
   }
 }
 
@@ -102,7 +114,14 @@ function compute(db: Db, row: ApplyRow, windowDays: number, now: number): { foll
       ? "1"
       : projectTargets.length === 0 || projectTargets.some((t) => t === null)
         ? "0"
-        : projectTargets.map((_, i) => `EXISTS (SELECT 1 FROM session_documents sd WHERE sd.session_id = s.id AND sd.document_id = :t${i} AND sd.hash = :h${i})`).join(" AND ");
+        : projectTargets
+            .map(
+              (_, i) =>
+                // The applied bytes, or a later version that still holds the fix (fix_versions).
+                `EXISTS (SELECT 1 FROM session_documents sd JOIN fix_versions fv ON fv.hash = sd.hash
+                         WHERE sd.session_id = s.id AND sd.document_id = :t${i} AND fv.apply_id = :apply AND fv.path = :p${i})`,
+            )
+            .join(" AND ");
   const params: Record<string, string | number | null> = {
     key: row.tripup_key,
     doc: row.document_id,
@@ -111,11 +130,13 @@ function compute(db: Db, row: ApplyRow, windowDays: number, now: number): { foll
     end: row.reverted_at ?? "9999",
     idle: new Date(now - IDLE_MS).toISOString(),
     project: row.scope_project_id,
+    subject: row.subject,
+    apply: row.apply_id,
   };
   projectTargets.forEach((target, i) => {
     if (!target) return;
     params[`t${i}`] = target.id;
-    params[`h${i}`] = target.hash;
+    params[`p${i}`] = files[i]!.path;
   });
   const inScope = scope.kind === "global" ? "s.project_status != 'ignored'" : "s.project_id = :project";
   const statement = db.prepare(
@@ -128,7 +149,7 @@ function compute(db: Db, row: ApplyRow, windowDays: number, now: number): { foll
          AND (s.started_at < :applied OR s.last_event_at <= :idle)
        ORDER BY s.started_at`,
   );
-  // Not every predicate uses every parameter (`:doc`, `:project`).
+  // Not every predicate uses every parameter (`:doc`, `:project`, `:subject`).
   statement.setAllowUnknownNamedParameters(true);
   const sessions = statement.all(params) as unknown as SessionRow[];
 
@@ -146,8 +167,9 @@ function compute(db: Db, row: ApplyRow, windowDays: number, now: number): { foll
   const hadFix = after.filter((s) => s.had_fix === 1).length;
 
   let result: Pick<Followup, "verdict" | "baselineRate" | "pFewer" | "pMore" | "recurrences">;
-  if (row.detector === "repeated_correction") {
-    result = { verdict: null, baselineRate: null, pFewer: null, pMore: null, recurrences: after.filter((s) => s.tripped === 1).length };
+  if (row.detector === "repeated_correction" || row.detector === "misled_by_file") {
+    // Blame is a model's judgment and one correction is a small sample: count recurrences, give no verdict.
+    result = { verdict: null, baselineRate: null, pFewer: null, pMore: null, recurrences: (row.detector === "misled_by_file" ? eligibleAfter : after).filter((s) => s.tripped === 1).length };
   } else if (row.detector === "unused_skill") {
     // Scope-level: any touch after apply is the fix working.
     const touched = after.some((s) => s.eligible === 1);

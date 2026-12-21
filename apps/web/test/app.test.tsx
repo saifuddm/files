@@ -390,6 +390,82 @@ describe("skills and docs", () => {
   });
 });
 
+describe("files and file trip-ups", () => {
+  const misled: TripupDetail = {
+    ...globalTripup,
+    key: "m1",
+    detector: "misled_by_file",
+    scope: { kind: "project", projectId: 1 },
+    subject: "docs/setup.md",
+    title: "Agents were corrected after reading docs/setup.md",
+    document: null,
+    fileKind: "docs",
+    projects: [{ projectId: 1, name: "Backbone", sessions: 2, findings: 2 }],
+    explanation: "You corrected agents right after they read this file.",
+    blames: [
+      {
+        file: "docs/setup.md",
+        sessionId: 7,
+        agent: "codex",
+        ts: "2026-12-18T10:00:00.000Z",
+        rule: "Use pnpm install, not npm install.",
+        why: "The setup steps still say npm.",
+        message: "no, we use pnpm here, the doc is outdated",
+        linesRead: "1-20",
+        quote: "Run npm install to set up.",
+      },
+    ],
+  };
+
+  it("shows why you corrected the agent: what you wrote, the line it read, and why it misled it", async () => {
+    renderApp(fakeClient({ tripups: vi.fn(async () => [summary(misled)]), tripup: vi.fn(async () => misled) }));
+    const row = await screen.findByRole("option", { name: /corrected after reading docs\/setup\.md/ });
+    expect(row.textContent).toContain("Misled by file");
+    expect(row.textContent).toContain("Docs");
+    expect(await screen.findByText("Why you corrected the agent (1)")).toBeTruthy();
+    expect(screen.getByText("“no, we use pnpm here, the doc is outdated”")).toBeTruthy();
+    expect(screen.getByText("Run npm install to set up.").closest("span")!.textContent).toBe("read lines 1-20: Run npm install to set up.");
+    expect(screen.getByText("The setup steps still say npm.")).toBeTruthy();
+    // The correction itself is the evidence: no separate "What happened".
+    expect(screen.queryByText("What happened")).toBeNull();
+  });
+
+  it("asks for a project, then lists its files, blamed first, filters by kind, and opens a file's trip-up", async () => {
+    const file = (relPath: string, kind: "code" | "docs", fields: { blamed?: number; tripupKey?: string | null; reads?: number } = {}) => ({
+      relPath,
+      kind,
+      touches: fields.reads ?? 3,
+      reads: fields.reads ?? 3,
+      edits: 0,
+      sessions: 2,
+      lastTouched: "2026-12-18T10:00:00.000Z",
+      byAgent: { claude: fields.reads ?? 3 },
+      blamed: fields.blamed ?? 0,
+      tripupKey: fields.tripupKey ?? null,
+    });
+    const files = vi.fn(async (_scope: string, kind?: string) =>
+      [file("docs/setup.md", "docs", { blamed: 2, tripupKey: "m1" }), file("src/db.ts", "code", { reads: 40 })].filter((f) => !kind || f.kind === kind),
+    );
+    const client = renderApp(fakeClient({ files, tripups: vi.fn(async () => [summary(misled)]), tripup: vi.fn(async () => misled) }));
+    await openSection("Files");
+    await userEvent.click(await screen.findByRole("button", { name: /Backbone/ }));
+    const options = await screen.findAllByRole("option");
+    expect(options.map((o) => o.textContent)).toEqual([expect.stringContaining("docs/setup.md2 corrections"), expect.stringContaining("src/db.ts")]);
+    expect(client.files).toHaveBeenCalledWith("project:1", undefined);
+    expect((await screen.findByRole("heading", { level: 2 })).textContent).toBe("docs/setup.md");
+
+    await userEvent.click(screen.getByRole("radio", { name: "Code" }));
+    await waitFor(() => expect(client.files).toHaveBeenCalledWith("project:1", "code"));
+    await waitFor(() => expect(screen.getAllByRole("option").map((o) => o.textContent)).toEqual([expect.stringContaining("src/db.ts")]));
+    expect(await screen.findByText("No correction traced a mistake back to this file.")).toBeTruthy();
+
+    await userEvent.click(screen.getByRole("radio", { name: "All" }));
+    await userEvent.click(await screen.findByRole("option", { name: /docs\/setup\.md/ }));
+    await userEvent.click(await screen.findByRole("button", { name: "See why and fix it" }));
+    expect(await screen.findByText("Why you corrected the agent (1)")).toBeTruthy();
+  });
+});
+
 describe("settings", () => {
   it("shows provider status and saves a provider change", async () => {
     const client = renderApp();

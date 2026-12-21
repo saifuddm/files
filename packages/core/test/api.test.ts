@@ -1,11 +1,14 @@
-import { readFileSync, statSync, existsSync, writeFileSync } from "node:fs";
+import { readFileSync, realpathSync, statSync, existsSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { commandExcerpt } from "../src/tripups/query.ts";
 import { ApiError, createApiClient, type CoreEvent, type FixProposal } from "@tripup/contracts";
 import { connectToCore, startCore } from "../src/index.ts";
-import { fakeProvider, fakeProviders, fixture, gitRepo, tempDir, write } from "./helpers.ts";
+import { execFileSync } from "node:child_process";
+import { openDatabase } from "../src/db/open.ts";
+import { DB_FILE_NAME } from "../src/paths.ts";
+import { fakeProvider, fakeProviders, fixture, gitRepo, newSweeper, readThenCorrected, tempDir, write } from "./helpers.ts";
 
 const SKILL_TEXT = Array.from({ length: 12 }, (_, i) => (i === 0 ? "# Demo" : `line ${i + 1}`)).join("\n") + "\n";
 
@@ -216,7 +219,7 @@ describe("fixes through the API", () => {
       // Nothing shown yet: nothing to acknowledge.
       expect((await rejection(client.acknowledge("fix", "global"))).code).toBe("conflict");
       const shown = await client.fixPrompt(tripup!.key);
-      expect(shown).toMatchObject({ provider: "claude", shape: "fix/1", acknowledged: false });
+      expect(shown).toMatchObject({ provider: "claude", shape: "fix/2", acknowledged: false });
       // The provider changes after the prompt was shown: the acknowledgement is refused.
       await client.updateSettings({ fix: { provider: "codex", model: "m" } });
       expect((await rejection(client.acknowledge("fix", "global", shown))).code).toBe("conflict");
@@ -395,6 +398,64 @@ describe("fixes through the API", () => {
       writeFileSync(skill, `${SKILL_TEXT}more\n`);
       expect((await rejection(client.applyFix(ready.id))).message).toMatch(/changed since the fix was generated/);
       expect(readFileSync(skill, "utf8")).toBe(`${SKILL_TEXT}more\n`);
+    } finally {
+      await core.close();
+    }
+  });
+});
+
+describe("a file trip-up through the API", () => {
+  it("fixes the blamed file before the catalog knows it, then catalogs it and keeps counting later versions that hold the fix", async () => {
+    const home = tempDir();
+    const repo = join(home, "repo");
+    const doc = join(repo, "docs", "setup.md");
+    write(doc, "# Setup\n\nRun npm install to set up.\n");
+    execFileSync("git", ["init", "-q", repo]);
+    execFileSync("git", ["-C", repo, "add", "docs/setup.md"]);
+    readThenCorrected(home, "5e55a0b1-0000-4000-8000-000000000401", "2026-12-01", ["docs/setup.md"], "no, we use pnpm install here, the doc is outdated");
+    const blame = JSON.stringify({
+      corrections: [{ messageId: "m1", rule: "Use pnpm install.", appliesTo: { tool: "shell", pattern: "npm install" }, source: { fileId: "f1", quote: "Run npm install to set up.", why: "It says npm." } }],
+    });
+    // Classification runs in the core's ingest worker with real providers: classify here with a fake, on the same data dir.
+    const { sweeper, dataDir } = newSweeper(home, { providers: fakeProviders({ ollama: fakeProvider("ollama", [blame]) }) });
+    await sweeper.sweep();
+    const fixReplies: string[] = [];
+    const claude = fakeProvider("claude", fixReplies);
+    const core = await startCore({ home, dataDir }, { watch: false, intervalMs: 0, initialSweep: false, classify: false, providers: fakeProviders({ claude }) });
+    const client = createApiClient({ baseUrl: core.url, token: core.info.token });
+    try {
+      await client.scan();
+      const tripup = (await client.tripups()).find((t) => t.detector === "misled_by_file")!;
+      expect(tripup).toMatchObject({ subject: "docs/setup.md", fileKind: "docs", applicable: true, document: null });
+      const realDoc = realpathSync(doc);
+
+      await client.updateSettings({ fix: { provider: "claude", model: "sonnet" } });
+      const preview = await client.fixPrompt(tripup.key);
+      expect(preview.prompt).toContain("Run npm install to set up.");
+      expect(preview.prompt).toContain("What in the file misled the agent: It says npm.");
+      await client.acknowledge("fix", tripup.scope.kind === "project" ? `project:${tripup.scope.projectId}` : "global");
+      fixReplies.push(
+        JSON.stringify({ kind: "file_edit", summary: "Say pnpm", rationale: "The doc said npm.", changes: [{ path: realDoc, edits: [{ oldText: "Run npm install", newText: "Run pnpm install" }], newContent: null }] }),
+      );
+      const ready = await settled(client, (await client.generateFix(tripup.key)).id);
+      expect(ready).toMatchObject({ status: "ready", kind: "file_edit", applicable: true });
+      await client.applyFix(ready.id);
+      expect(readFileSync(doc, "utf8")).toBe("# Setup\n\nRun pnpm install to set up.\n");
+
+      // The next sweep catalogs the file; a later edit that keeps the fix is still a version with the fix, one that undoes it is not.
+      await client.scan();
+      writeFileSync(doc, "# Setup\n\nRun pnpm install to set up.\nThen run the tests.\n");
+      await client.scan();
+      writeFileSync(doc, "# Setup\n\nRun npm install to set up.\n");
+      await client.scan();
+      const db = openDatabase(join(dataDir, DB_FILE_NAME), { readOnly: true });
+      try {
+        expect(db.prepare("SELECT kind FROM documents WHERE path = ?").get(realDoc)).toEqual({ kind: "repo_file" });
+        expect((db.prepare("SELECT count(*) AS n FROM fix_versions WHERE path = ?").get(realDoc) as { n: number }).n).toBe(2);
+      } finally {
+        db.close();
+      }
+      expect(await client.followup(ready.id)).toMatchObject({ verdict: null, recurrences: 0 });
     } finally {
       await core.close();
     }

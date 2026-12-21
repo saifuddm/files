@@ -1,7 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { DetectorName, unusedSkillGroups, type ApiClient } from "@tripup/contracts";
+import { DetectorName, FileKind, unusedSkillGroups, type ApiClient } from "@tripup/contracts";
 import { CORE_VERSION } from "@tripup/core";
 import { withCore } from "./connection.ts";
 import { CliError, errorOf, type Context } from "./context.ts";
@@ -27,7 +27,7 @@ export function createMcpServer(ctx: Context): McpServer {
     { name: "tripup", version: CORE_VERSION },
     {
       instructions:
-        "Tripup reads this Mac's Claude Code, Codex, and Antigravity session logs and finds trip-ups: places where agents keep stumbling over the user's instructions and skills (reading past the end of a document, missing skill files, re-read loops, unused skills, repeated user corrections). Use list_scopes and list_tripups to find them, get_tripup for evidence, skill_usage to see which documents agents use, and list_followups to see whether applied fixes work. propose_fix only drafts a fix; a person reviews and applies it.",
+        "Tripup reads this Mac's Claude Code, Codex, and Antigravity session logs and finds trip-ups: files agents keep stumbling over. Any file in a repository can be one (code, tests, docs, config, instructions, skills): when the user corrected an agent, Tripup traces the mistake to the file the agent read that misled it (misled_by_file). It also finds reads past the end of a document, missing skill files, re-read loops, unused skills, and repeated corrections no file explains. Use list_scopes and list_tripups to find them, get_tripup for evidence and the corrections that blamed a file, file_usage to see which files agents read and edit in a project, skill_usage for skills and instruction documents, and list_followups to see whether applied fixes work. propose_fix only drafts a fix; a person reviews and applies it.",
     },
   );
 
@@ -83,6 +83,28 @@ export function createMcpServer(ctx: Context): McpServer {
         const detail = await client.tripup(await resolveTripupKey(client, key));
         const memberGroups = unusedSkillGroups(detail);
         return memberGroups.length > 0 ? { ...detail, memberGroups } : detail;
+      }),
+  );
+
+  server.registerTool(
+    "file_usage",
+    {
+      title: "File usage",
+      description:
+        "Every file agents read or edited in one project (code, tests, docs, config, instructions, skills): touches (one per tool call), reads, edits, sessions, last touched, touches by agent, the file's kind, and how many user corrections blamed it, with the misled_by_file trip-up key when there is one. Blamed files first, then most touched. Needs a project scope.",
+      inputSchema: {
+        scope: z.string().describe("A project: its `key` from list_scopes (project:<id>), id, name, or a path inside it."),
+        kind: FileKind.optional().describe("Only files of this kind."),
+        limit: limit(100),
+      },
+      annotations: READ,
+    },
+    ({ scope, kind, limit }) =>
+      call(async (client) => {
+        const resolved = await resolveScope(client, scope);
+        if (!resolved?.startsWith("project:")) throw new CliError("bad_request", "file_usage needs a project scope");
+        const all = await client.files(resolved, kind);
+        return { total: all.length, files: all.slice(0, limit ?? 100) };
       }),
   );
 

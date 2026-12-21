@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { API, CoreEvent, envelope, EVENTS_PATH, type ApiName, type ErrorCode } from "./api.ts";
+import type { FileKind } from "./catalog.ts";
 import type { ProviderId, ProviderRole } from "./providers.ts";
 import type { SettingsPatch } from "./settings.ts";
 
@@ -105,6 +106,7 @@ export function createApiClient(options: ApiClientOptions) {
     tripups: (scope?: string) => call("tripups", { query: { scope } }),
     tripup: (key: string) => call("tripup", { params: { key } }),
     usage: (scope?: string) => call("usage", { query: { scope } }),
+    files: (scope: string, kind?: FileKind) => call("files", { query: { scope, kind } }),
     fixPrompt: (key: string, escalateFrom?: number, member?: string) => call("fixPrompt", { params: { key }, query: { escalateFrom, member } }),
     detectPrompt: (scope: string) => call("detectPrompt", { query: { scope } }),
     detectStatus: () => call("detectStatus"),

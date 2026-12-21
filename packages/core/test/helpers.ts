@@ -107,3 +107,24 @@ export function fakeProviders(overrides: Partial<Providers> = {}): Providers {
     ...overrides,
   };
 }
+
+/** A Claude transcript in `repo` where the agent reads the given files, runs npm, and the user corrects it. */
+export function readThenCorrected(home: string, id: string, day: string, reads: string[], correction: string) {
+  const cwd = join(home, "repo");
+  const base = { cwd, sessionId: id, isSidechain: false };
+  const typed = (uuid: string, parent: string | null, at: string, content: string) => ({
+    ...base, type: "user", uuid, parentUuid: parent, timestamp: `${day}T10:00:${at}.000Z`, userType: "external", promptSource: "typed", origin: { kind: "human" }, message: { role: "user", content },
+  });
+  const tools = [...reads.map((path, i) => ({ id: `${id}-r${i}`, name: "Read", input: { file_path: join(cwd, path) }, result: "     1\tok" })), { id: `${id}-x`, name: "Bash", input: { command: "npm install" }, result: "ok" }];
+  const lines: unknown[] = [typed(`${id}-u1`, null, "00", "set up the project")];
+  let parent = `${id}-u1`;
+  tools.forEach((tool, i) => {
+    const at = String(i * 2 + 1).padStart(2, "0");
+    lines.push({ ...base, type: "assistant", uuid: `${id}-a${i}`, parentUuid: parent, timestamp: `${day}T10:00:${at}.000Z`, message: { id: `${id}-m${i}`, type: "message", role: "assistant", content: [{ type: "tool_use", id: tool.id, name: tool.name, input: tool.input }] } });
+    lines.push({ ...base, type: "user", uuid: `${id}-t${i}`, parentUuid: `${id}-a${i}`, timestamp: `${day}T10:00:${String(i * 2 + 2).padStart(2, "0")}.000Z`, message: { role: "user", content: [{ tool_use_id: tool.id, type: "tool_result", content: tool.result }] } });
+    parent = `${id}-t${i}`;
+  });
+  lines.push(typed(`${id}-u2`, parent, "50", correction));
+  write(join(home, ".claude", "projects", "-repo", `${id}.jsonl`), lines.map((line) => JSON.stringify(line)).join("\n") + "\n");
+}
+

@@ -1,5 +1,5 @@
 import type { ParseArgsOptionsConfig } from "node:util";
-import { ApiError, fixableMembers, ProviderId, ProviderRole, scopeKey, type ApiClient, type PromptPreview, type Settings, type SettingsPatch } from "@tripup/contracts";
+import { ApiError, FileKind, fixableMembers, ProviderId, ProviderRole, scopeKey, type ApiClient, type PromptPreview, type Settings, type SettingsPatch } from "@tripup/contracts";
 import { acquireCore, connectToCore, CoreLockedError, type Core } from "@tripup/core";
 import { coreOptionsFor, LOCK_WAIT_MS, viaNote, withCore } from "./connection.ts";
 import { CliError, usageError, type Context } from "./context.ts";
@@ -119,6 +119,23 @@ export const COMMANDS: Command[] = [
       withCore(ctx, "any", async ({ client, via }) => {
         const detail = await client.tripup(await resolveTripupKey(client, args.positionals[0]!));
         return { data: detail, human: render.tripupText(detail, await labels(client)), notes: [viaNote(via)] };
+      }),
+  },
+  {
+    path: ["files"],
+    args: "--scope <project> [--kind code|test|docs|config|instructions|skill]",
+    summary: "Files: every file agents read or edited in a project, with the corrections that blamed it",
+    options: { ...scopeOption, kind: { type: "string" } } as const satisfies ParseArgsOptionsConfig,
+    arity: [0, 0],
+    run: (ctx, args) =>
+      withCore(ctx, "any", async ({ client, via }) => {
+        const scope = await resolveScope(client, str(args, "scope"));
+        if (!scope?.startsWith("project:")) throw usageError("files needs --scope <project>: a project id or name, or a path inside it");
+        const kindText = str(args, "kind");
+        const kind = kindText === undefined ? undefined : FileKind.safeParse(kindText);
+        if (kind && !kind.success) throw usageError(`kind must be one of ${FileKind.options.join(", ")}`);
+        const files = await client.files(scope, kind?.data);
+        return { data: files, human: render.filesText(files), notes: [viaNote(via)] };
       }),
   },
   {

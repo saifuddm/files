@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import type { ApiClient } from "@tripup/contracts";
 import { ALL_SCOPE } from "./format.ts";
 import { LiveProvider } from "./live.tsx";
+import { FilesScreen } from "./screens/Files.tsx";
 import { FollowupsScreen } from "./screens/Followups.tsx";
 import { SettingsScreen } from "./screens/Settings.tsx";
 import { TripupsScreen } from "./screens/Tripups.tsx";
@@ -9,7 +10,7 @@ import { UsageScreen } from "./screens/Usage.tsx";
 import { Sidebar } from "./Sidebar.tsx";
 import { Toolbar } from "./Toolbar.tsx";
 
-export type Screen = "tripups" | "followups" | "usage" | "settings";
+export type Screen = "tripups" | "followups" | "files" | "usage" | "settings";
 
 /** Where the user is: screen, scope, and the selection on each screen. */
 export interface Nav {
@@ -18,6 +19,8 @@ export interface Nav {
   tripup: string | null;
   followup: number | null;
   document: number | null;
+  /** Files: the selected file's project-relative path. */
+  file: string | null;
   /** Set by "Try a stronger fix" on a failing follow-up: generate for this trip-up from that proposal. */
   escalate: { key: string; from: number } | null;
 }
@@ -36,11 +39,12 @@ function initialNav(): Nav {
   }
   const screen = new URLSearchParams(location.search).get("screen");
   return {
-    screen: screen === "followups" || screen === "usage" || screen === "settings" ? screen : "tripups",
+    screen: screen === "followups" || screen === "files" || screen === "usage" || screen === "settings" ? screen : "tripups",
     scope,
     tripup: null,
     followup: null,
     document: null,
+    file: null,
     escalate: null,
   };
 }
@@ -52,7 +56,7 @@ export function App({ client, desktop = false }: { client: ApiClient; desktop?: 
       setNav((current) => {
         const next = { ...current, ...patch };
         // A new scope starts each screen at its first item.
-        if (patch.scope !== undefined && patch.scope !== current.scope) Object.assign(next, { tripup: null, followup: null, document: null, escalate: null, ...patch });
+        if (patch.scope !== undefined && patch.scope !== current.scope) Object.assign(next, { tripup: null, followup: null, document: null, file: null, escalate: null, ...patch });
         return next;
       }),
     [],
@@ -75,6 +79,7 @@ export function App({ client, desktop = false }: { client: ApiClient; desktop?: 
           <main className="min-h-0 min-w-0">
             {nav.screen === "tripups" && <TripupsScreen nav={nav} navigate={navigate} />}
             {nav.screen === "followups" && <FollowupsScreen nav={nav} navigate={navigate} />}
+            {nav.screen === "files" && <FilesScreen nav={nav} navigate={navigate} />}
             {nav.screen === "usage" && <UsageScreen nav={nav} navigate={navigate} />}
             {nav.screen === "settings" && <SettingsScreen />}
           </main>
