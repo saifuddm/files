@@ -5,7 +5,7 @@ import { AGENT_LABEL, ago, ALL_SCOPE, apiScope, count, plural, scopeTag } from "
 import { useResource } from "../live.tsx";
 import { useScopes } from "../resources.ts";
 import { scopeLabel } from "../Toolbar.tsx";
-import { Detail, DetailTitle, Failed, ListItem, ListPane, Loading, Notice, Section } from "../ui.tsx";
+import { Detail, DetailTitle, Failed, List, ListItem, ListPane, Loading, Notice, Section } from "../ui.tsx";
 
 /** Untouched documents listed below the touched ones; the rest are counted. */
 const UNTOUCHED_SHOWN = 50;
@@ -14,7 +14,7 @@ const AGENT_COLOR: Record<Agent, string> = { claude: "var(--tripped)", codex: "v
 
 export function UsageScreen({ nav, navigate }: { nav: Nav; navigate: Navigate }) {
   const scopes = useScopes();
-  const usage = useResource(`usage:${nav.scope}`, (client) => client.usage(apiScope(nav.scope)));
+  const usage = useResource(["usage", nav.scope], (client) => client.usage(apiScope(nav.scope)));
   const sorted = useMemo(
     () => [...(usage.data ?? [])].sort((a, b) => b.touches - a.touches || b.reads - a.reads || a.document.relPath.localeCompare(b.document.relPath)),
     [usage.data],
@@ -30,20 +30,20 @@ export function UsageScreen({ nav, navigate }: { nav: Nav; navigate: Navigate })
 
   return (
     <div className="grid h-full grid-cols-[300px_minmax(0,1fr)]">
-      <ListPane label="Documents">
+      <ListPane>
         {usage.error && !usage.data ? (
-          <Failed error={usage.error} retry={usage.reload} />
+          <Failed error={usage.error} retry={usage.refetch} />
         ) : !usage.data ? (
           <Loading what="skills and docs" />
         ) : sorted.length === 0 ? (
           <Notice>No skills or instruction files found for {scopeLabel(nav.scope, scopes.data)}.</Notice>
         ) : (
           <>
+            <List label="Documents" value={selected ? String(selected.document.id) : undefined} onValueChange={(id) => navigate({ document: Number(id) })}>
             {shown.map((usage) => (
               <ListItem
                 key={usage.document.id}
-                selected={usage.document.id === selected?.document.id}
-                onSelect={() => navigate({ document: usage.document.id })}
+                value={String(usage.document.id)}
                 title={<span className="font-mono text-[11px] break-all">{documentLabel(usage.document)}</span>}
                 meta={
                   usage.touches > 0 ? (
@@ -60,11 +60,12 @@ export function UsageScreen({ nav, navigate }: { nav: Nav; navigate: Navigate })
                 }
               />
             ))}
+            </List>
             {untouched.length > UNTOUCHED_SHOWN && <Notice>and {count(untouched.length - UNTOUCHED_SHOWN)} more never touched</Notice>}
           </>
         )}
       </ListPane>
-      {selected ? <UsageView usage={selected} /> : <div />}
+      {selected ? <UsageView key={selected.document.id} usage={selected} /> : <div />}
     </div>
   );
 }
@@ -72,7 +73,7 @@ export function UsageScreen({ nav, navigate }: { nav: Nav; navigate: Navigate })
 export function AgentBar({ byAgent, total, small = false }: { byAgent: DocumentUsage["byAgent"]; total: number; small?: boolean }) {
   const entries = (Object.entries(byAgent) as Array<[Agent, number]>).filter(([, n]) => n > 0);
   return (
-    <span className={`flex overflow-hidden rounded-sm bg-grid ${small ? "h-1.5 w-12" : "h-2 w-full"}`} aria-hidden={small}>
+    <span data-grow={small ? undefined : true} className={`flex origin-left overflow-hidden rounded-sm bg-grid ${small ? "h-1.5 w-12" : "h-2 w-full"}`} aria-hidden={small}>
       {entries.map(([agent, n]) => (
         <span key={agent} className="block h-full" style={{ width: `${(n / Math.max(1, total)) * 100}%`, background: AGENT_COLOR[agent] }} title={`${AGENT_LABEL[agent]}: ${n}`} />
       ))}
@@ -140,7 +141,8 @@ export function UsageView({ usage }: { usage: DocumentUsage }) {
                 </span>
                 <span className="h-3 rounded-sm bg-grid">
                   <span
-                    className="block h-full rounded-sm bg-accent"
+                    data-grow
+                    className="block h-full origin-left rounded-sm bg-accent"
                     style={{ width: section.reads === 0 ? 0 : `${Math.max(4, (section.reads / most) * 100)}%`, opacity: 0.35 + 0.65 * (section.reads / most) }}
                   />
                 </span>

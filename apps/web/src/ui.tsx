@@ -1,9 +1,15 @@
 import type { ReactNode } from "react";
+import { LoaderCircle } from "lucide-react";
+import { RadioGroup } from "radix-ui";
 import type { Tone } from "./format.ts";
+import { Mascot, type MascotState } from "./Mascot.tsx";
+import { enterDetail, enterRows, useAnimation } from "./motion.ts";
 
 export const Dot = ({ tone }: { tone: Tone }) => <span className="dot" data-tone={tone} aria-hidden />;
 
-export const Spinner = ({ label }: { label?: string }) => <span className="spinner" role="progressbar" aria-label={label ?? "Loading"} />;
+export const Spinner = ({ label }: { label?: string }) => (
+  <LoaderCircle size={12} className="flex-none animate-spin text-muted-fg" role="progressbar" aria-hidden={false} aria-label={label ?? "Loading"} />
+);
 
 export function Section({ title, children }: { title: ReactNode; children: ReactNode }) {
   return (
@@ -14,10 +20,11 @@ export function Section({ title, children }: { title: ReactNode; children: React
   );
 }
 
-/** Placeholder text for an empty, loading, or failed pane. */
-export function Notice({ children, action }: { children: ReactNode; action?: ReactNode }) {
+/** Placeholder text for an empty, loading, or failed pane, with Trip above it when the moment deserves it. */
+export function Notice({ children, action, mascot }: { children: ReactNode; action?: ReactNode; mascot?: MascotState }) {
   return (
-    <div className="grid gap-2 px-3 py-3.5 text-xs text-muted-fg">
+    <div className={`grid gap-2 px-3 py-3.5 text-xs text-muted-fg ${mascot ? "justify-items-center py-8 text-center" : ""}`}>
+      {mascot && <Mascot state={mascot} size={88} />}
       <div className="max-w-[52ch] text-pretty">{children}</div>
       {action}
     </div>
@@ -38,6 +45,7 @@ export function Loading({ what }: { what: string }) {
 export function Failed({ error, retry }: { error: Error; retry?: () => void }) {
   return (
     <Notice
+      mascot="tripped"
       action={
         retry && (
           <div>
@@ -55,33 +63,30 @@ export function Failed({ error, retry }: { error: Error; retry?: () => void }) {
   );
 }
 
-/** Left-hand list of a two-pane screen. */
-export function ListPane({ label, children }: { label: string; children: ReactNode }) {
+/** Left-hand column of a two-pane screen: scrolls, and holds notices and one or more `List`s. */
+export function ListPane({ children }: { children: ReactNode }) {
+  return <div className="hair-r min-w-0 overflow-y-auto">{children}</div>;
+}
+
+/** A single-select list: Radix's radio group gives it roving focus, and arrow keys select as they move. */
+export function List({ label, value, onValueChange, children }: { label: string; value: string | undefined; onValueChange: (value: string) => void; children: ReactNode }) {
+  const ref = useAnimation<HTMLDivElement>(enterRows, []);
   return (
-    <div className="hair-r min-w-0 overflow-y-auto" role="listbox" aria-label={label}>
+    <RadioGroup.Root ref={ref} aria-label={label} orientation="vertical" value={value ?? ""} onValueChange={onValueChange} className="grid">
       {children}
-    </div>
+    </RadioGroup.Root>
   );
 }
 
-export function ListItem({ selected, onSelect, title, meta }: { selected: boolean; onSelect: () => void; title: ReactNode; meta: ReactNode }) {
+export function ListItem({ value, title, meta }: { value: string; title: ReactNode; meta: ReactNode }) {
   return (
-    <button
-      role="option"
-      aria-selected={selected}
-      onClick={onSelect}
-      onKeyDown={(event) => {
-        if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
-        event.preventDefault();
-        const sibling = (event.key === "ArrowDown" ? event.currentTarget.nextElementSibling : event.currentTarget.previousElementSibling) as HTMLButtonElement | null;
-        sibling?.focus();
-        sibling?.click();
-      }}
-      className={`focus-ring hair-b grid w-full min-w-0 gap-[3px] px-3 py-2.5 text-left ${selected ? "bg-selected" : "hover:bg-muted"}`}
+    <RadioGroup.Item
+      value={value}
+      className="focus-ring hair-b grid w-full min-w-0 gap-[3px] px-3 py-2.5 text-left hover:bg-muted data-[state=checked]:bg-selected"
     >
       <span className="text-xs text-pretty">{title}</span>
       <span className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-fg">{meta}</span>
-    </button>
+    </RadioGroup.Item>
   );
 }
 
@@ -116,8 +121,14 @@ export function Diff({ path, caption, diff }: { path: string; caption?: string; 
   );
 }
 
+/** The right-hand pane of a two-pane screen; it animates in when it mounts, so give each item its own key. */
 export function Detail({ children }: { children: ReactNode }) {
-  return <div className="grid min-w-0 content-start gap-4 overflow-y-auto px-[18px] py-4">{children}</div>;
+  const ref = useAnimation<HTMLDivElement>(enterDetail, []);
+  return (
+    <div ref={ref} className="grid min-w-0 content-start gap-4 overflow-y-auto px-[18px] py-4">
+      {children}
+    </div>
+  );
 }
 
 export function DetailTitle({ title, tags }: { title: string; tags: ReactNode }) {

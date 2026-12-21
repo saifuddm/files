@@ -8,5 +8,6 @@ export default defineConfig({
     root: import.meta.dirname,
     environment: "jsdom",
     include: ["test/**/*.test.tsx"],
+    setupFiles: ["test/setup.ts"],
   },
 });

@@ -1,18 +1,19 @@
 import { useEffect, useState } from "react";
 import { FIX_LADDER, type Followup, type FollowupDetail, type FollowupSession } from "@tripup/contracts";
 import type { Nav, Navigate } from "../App.tsx";
-import { apiScope, day, FIX_KIND_LABEL, plural, scopeTag, VERDICT_LABEL, VERDICT_TONE } from "../format.ts";
+import { day, FIX_KIND_LABEL, plural, scopeTag, VERDICT_LABEL, VERDICT_TONE } from "../format.ts";
 import { useLive, useResource } from "../live.tsx";
-import { useScopes } from "../resources.ts";
+import { useFollowups, useScopes } from "../resources.ts";
 import { scopeLabel } from "../Toolbar.tsx";
-import { Detail, DetailTitle, Dot, Failed, ListItem, ListPane, Loading, Notice, Section } from "../ui.tsx";
+import { Mascot } from "../Mascot.tsx";
+import { Detail, DetailTitle, Dot, Failed, List, ListItem, ListPane, Loading, Notice, Section } from "../ui.tsx";
 
 /** Squares shown for the "after" row before there is enough to judge. */
 const MIN_AFTER_SQUARES = 10;
 
 export function FollowupsScreen({ nav, navigate }: { nav: Nav; navigate: Navigate }) {
   const scopes = useScopes();
-  const list = useResource(`followups:${nav.scope}`, (client) => client.followups(apiScope(nav.scope)));
+  const list = useFollowups(nav.scope);
   const items = [...(list.data ?? [])].sort((a, b) => b.appliedAt.localeCompare(a.appliedAt));
   const selected = items.find((f) => f.proposalId === nav.followup) ?? items[0] ?? null;
 
@@ -22,25 +23,21 @@ export function FollowupsScreen({ nav, navigate }: { nav: Nav; navigate: Navigat
 
   return (
     <div className="grid h-full grid-cols-[300px_minmax(0,1fr)]">
-      <ListPane label="Follow-ups">
+      <ListPane>
         {list.error && !list.data ? (
-          <Failed error={list.error} retry={list.reload} />
+          <Failed error={list.error} retry={list.refetch} />
         ) : !list.data ? (
           <Loading what="follow-ups" />
         ) : items.length === 0 ? (
-          <Notice>
+          <Notice mascot="idle">
             Nothing to follow up in {scopeLabel(nav.scope, scopes.data)} yet. Apply a fix from Trip-ups and Tripup compares the sessions after it with the ones before.
           </Notice>
         ) : (
-          items.map((followup) => (
-            <ListItem
-              key={followup.proposalId}
-              selected={followup.proposalId === selected?.proposalId}
-              onSelect={() => navigate({ followup: followup.proposalId })}
-              title={followup.title}
-              meta={<FollowupMeta followup={followup} />}
-            />
-          ))
+          <List label="Follow-ups" value={selected ? String(selected.proposalId) : undefined} onValueChange={(id) => navigate({ followup: Number(id) })}>
+            {items.map((followup) => (
+              <ListItem key={followup.proposalId} value={String(followup.proposalId)} title={followup.title} meta={<FollowupMeta followup={followup} />} />
+            ))}
+          </List>
         )}
       </ListPane>
       {selected ? <FollowupDetailPane key={selected.proposalId} id={selected.proposalId} navigate={navigate} /> : <div />}
@@ -66,8 +63,8 @@ function FollowupMeta({ followup }: { followup: Followup }) {
 }
 
 function FollowupDetailPane({ id, navigate }: { id: number; navigate: Navigate }) {
-  const detail = useResource(`followup:${id}`, (client) => client.followup(id));
-  if (detail.error && !detail.data) return <Failed error={detail.error} retry={detail.reload} />;
+  const detail = useResource(["followup", id], (client) => client.followup(id));
+  if (detail.error && !detail.data) return <Failed error={detail.error} retry={detail.refetch} />;
   if (!detail.data) return <Loading what="the follow-up" />;
   return <FollowupView followup={detail.data} navigate={navigate} />;
 }
@@ -107,6 +104,8 @@ export function FollowupView({ followup, navigate }: { followup: FollowupDetail;
   const before = followup.sessions.filter((s) => s.phase === "baseline");
   const after = followup.sessions.filter((s) => s.phase === "after");
   const tone = followup.verdict ? VERDICT_TONE[followup.verdict] : "neutral";
+  // Trip celebrates a fix that works and falls over one that doesn't; other verdicts keep the dot.
+  const verdictMascot = followup.revertedAt ? null : followup.verdict === "working" ? "happy" : followup.verdict === "failing" ? "tripped" : null;
   const waiting = followup.revertedAt || followup.verdict === "working" || followup.verdict === "failing" ? 0 : Math.max(0, MIN_AFTER_SQUARES - after.length);
 
   const revert = async () => {
@@ -135,12 +134,19 @@ export function FollowupView({ followup, navigate }: { followup: FollowupDetail;
           </>
         }
       />
-      <p className="m-0 flex max-w-[64ch] items-baseline gap-2 text-xs text-pretty">
-        <span className="translate-y-[-1px]">
-          <Dot tone={tone} />
-        </span>
-        <span>{verdictSentence(followup)}</span>
-      </p>
+      {verdictMascot ? (
+        <p className="m-0 flex max-w-[64ch] items-center gap-3 text-xs text-pretty">
+          <Mascot state={verdictMascot} size={56} />
+          <span>{verdictSentence(followup)}</span>
+        </p>
+      ) : (
+        <p className="m-0 flex max-w-[64ch] items-baseline gap-2 text-xs text-pretty">
+          <span className="translate-y-[-1px]">
+            <Dot tone={tone} />
+          </span>
+          <span>{verdictSentence(followup)}</span>
+        </p>
+      )}
 
       {followup.detector !== "unused_skill" && (
         <Section title="One square per session that met the trip-up's conditions">
@@ -237,5 +243,5 @@ function Square({ kind, title }: { kind: "bad" | "ok" | "wait"; title?: string }
       : kind === "ok"
         ? "shadow-[inset_0_0_0_1px_var(--muted-foreground)]"
         : "border border-dashed border-muted-fg/60 bg-grid";
-  return <i className={`block size-3 rounded-[3px] ${style}`} title={title} />;
+  return <i data-pop className={`block size-3 rounded-[3px] ${style}`} title={title} />;
 }

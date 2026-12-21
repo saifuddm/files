@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { createApiClient } from "@tripup/contracts";
 import { App } from "./App.tsx";
 import { hashConnection, type CoreState, type DesktopBridge } from "./bridge.ts";
-import { Spinner } from "./ui.tsx";
+import { Mascot } from "./Mascot.tsx";
 
 /**
  * Finds the core and shows its state: starting, failed, or the app. In the desktop app the
@@ -39,6 +39,7 @@ export function CoreGate({ state, desktop, onRestart }: { state: CoreState; desk
       <div className="grid place-items-center p-8">
         {state.state === "failed" ? (
           <div className="grid max-w-[46ch] justify-items-center gap-3 text-center" role="alert">
+            <Mascot state="tripped" size={120} />
             <div className="text-[13px] font-medium">Tripup couldn't start</div>
             <p className="selectable m-0 text-xs text-pretty text-muted-fg">{state.message}</p>
             {onRestart && (
@@ -49,7 +50,7 @@ export function CoreGate({ state, desktop, onRestart }: { state: CoreState; desk
           </div>
         ) : (
           <div className="grid justify-items-center gap-2.5 text-center" role="status">
-            <Spinner label="Starting Tripup" />
+            <Mascot state="reading" size={120} />
             <div className="text-[13px] font-medium">Starting Tripup…</div>
             <p className="m-0 max-w-[44ch] text-xs text-pretty text-muted-fg">Opening the database and starting to read your agent sessions. Nothing leaves this Mac.</p>
           </div>

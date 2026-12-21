@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import type { ApiClient } from "@tripup/contracts";
+import { CommandBar } from "./CommandBar.tsx";
 import { ALL_SCOPE } from "./format.ts";
 import { LiveProvider } from "./live.tsx";
 import { FilesScreen } from "./screens/Files.tsx";
@@ -70,10 +71,13 @@ export function App({ client, desktop = false }: { client: ApiClient; desktop?: 
     }
   }, [nav.scope]);
 
+  const [commandsOpen, setCommandsOpen] = useState(false);
+
   return (
     <LiveProvider client={client}>
+      <CommandBar open={commandsOpen} onOpenChange={setCommandsOpen} nav={nav} navigate={navigate} />
       <div className="grid h-full grid-rows-[auto_minmax(0,1fr)]">
-        <Toolbar nav={nav} navigate={navigate} desktop={desktop} />
+        <Toolbar nav={nav} navigate={navigate} desktop={desktop} onOpenCommands={() => setCommandsOpen(true)} />
         <div className="grid min-h-0 grid-cols-[180px_minmax(0,1fr)]">
           <Sidebar nav={nav} navigate={navigate} />
           <main className="min-h-0 min-w-0">
