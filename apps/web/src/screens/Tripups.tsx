@@ -14,7 +14,9 @@ export const sortTripups = (tripups: readonly Tripup[]) =>
   [...tripups].sort((a, b) => Number(b.applicable) - Number(a.applicable) || b.sessions - a.sessions || b.findings - a.findings || b.lastSeen.localeCompare(a.lastSeen));
 
 /** Unused skills from plugins and synced sources: read-only, so nothing to fix here; grouped at the bottom. */
-const isReadOnlyRollup = (tripup: Tripup) => tripup.detector === "unused_skill" && !tripup.applicable;
+const isReadOnlyRollup = (tripup: Tripup) => tripup.detector === "unused_skill" && tripup.noFixReason === "read_only";
+
+const NO_FIX_TAG = { read_only: "Read-only", manual_only: "Manual-only" } as const;
 
 export function TripupsScreen({ nav, navigate }: { nav: Nav; navigate: Navigate }) {
   const scopes = useScopes();
@@ -46,7 +48,7 @@ export function TripupsScreen({ nav, navigate }: { nav: Nav; navigate: Navigate 
               {agentsLabel(tripup.agents)} · {tripup.sessions}×
             </span>
           )}
-          {!tripup.applicable && <span className="tag">Read-only</span>}
+          {tripup.noFixReason && <span className="tag">{NO_FIX_TAG[tripup.noFixReason]}</span>}
         </>
       }
     />

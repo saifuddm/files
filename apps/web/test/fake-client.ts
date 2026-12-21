@@ -21,6 +21,7 @@ export const globalTripup: TripupDetail = {
   lastSeen: "2026-12-17T10:00:00.000Z",
   agents: ["claude", "codex"],
   applicable: true,
+  noFixReason: null,
   projects: [
     { projectId: 1, name: "Backbone", sessions: 22, findings: 23 },
     { projectId: 2, name: "appear-automations", sessions: 6, findings: 7 },
@@ -56,6 +57,7 @@ export const readOnlyTripup: TripupDetail = {
   sessions: 0,
   agents: [],
   applicable: false,
+  noFixReason: "read_only",
   projects: [],
   evidence: [],
   members: ["notion-search", "notion-write"],

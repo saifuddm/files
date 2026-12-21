@@ -151,6 +151,7 @@ describe("trip-ups", () => {
       title: "2 skills unused in 40 sessions over 30 days (2 manual-only)",
       document: null,
       applicable: false,
+      noFixReason: "manual_only",
       members: skills,
       manualOnlyMembers: skills,
       fixPerMember: false,
@@ -161,6 +162,33 @@ describe("trip-ups", () => {
     expect(screen.queryByText(/Agents can load these/)).toBeNull();
     expect(screen.queryByRole("radiogroup")).toBeNull();
     expect(screen.queryByRole("button", { name: "Generate fix" })).toBeNull();
+  });
+
+  it("keeps an all-manual-only roll-up of the user's own skills in the list, tagged Manual-only, apart from read-only plugin roll-ups", async () => {
+    const manual = summary({
+      ...globalTripup,
+      key: "m1",
+      detector: "unused_skill",
+      title: "2 skills unused in 40 sessions over 30 days (2 manual-only)",
+      scope: { kind: "project", projectId: 1 },
+      document: null,
+      sessions: 0,
+      agents: [],
+      applicable: false,
+      noFixReason: "manual_only",
+    });
+    const plugin = summary({ ...readOnlyTripup, key: "x1", title: "plugin x1: skills unused" });
+    renderApp(fakeClient({ tripups: vi.fn(async () => [manual, plugin, summary(globalTripup)]) }));
+    const options = await screen.findAllByRole("option");
+    // Fixable first, then the manual-only roll-up; the plugin roll-up stays in the collapsed read-only group.
+    expect(options.map((o) => o.textContent)).toEqual([expect.stringContaining("past the end"), expect.stringContaining("(2 manual-only)")]);
+    expect(within(options[1]!).getByText("Manual-only")).toBeTruthy();
+    expect(within(options[1]!).queryByText("Read-only")).toBeNull();
+    const group = screen.getByRole("button", { name: /Plugin skills you never use \(read-only\) · 1/ });
+    await userEvent.click(group);
+    const plugins = screen.getAllByRole("option").find((o) => o.textContent?.includes("plugin x1"))!;
+    expect(within(plugins).getByText("Read-only")).toBeTruthy();
+    expect(within(plugins).queryByText("Manual-only")).toBeNull();
   });
 
   it("shows every scope by default, fixable first, with read-only plugin roll-ups grouped at the bottom", async () => {
