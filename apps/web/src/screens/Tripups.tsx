@@ -27,8 +27,11 @@ export function TripupsScreen({ nav, navigate }: { nav: Nav; navigate: Navigate 
   const items = sorted.filter((t) => !isReadOnlyRollup(t));
   const plugins = sorted.filter(isReadOnlyRollup);
   const selectedPlugin = plugins.some((t) => t.key === nav.tripup);
-  const [pluginsOpen, setPluginsOpen] = useState(false);
-  const showPlugins = pluginsOpen || selectedPlugin;
+  // Opens when a plugin roll-up is selected from elsewhere (⌘K); the user can still close it, and the detail stays.
+  const [pluginsOpen, setPluginsOpen] = useState(selectedPlugin);
+  useEffect(() => {
+    if (selectedPlugin) setPluginsOpen(true);
+  }, [selectedPlugin, nav.tripup]);
   const selected = sorted.find((t) => t.key === nav.tripup) ?? items[0] ?? plugins[0] ?? null;
 
   useEffect(() => {
@@ -74,10 +77,11 @@ export function TripupsScreen({ nav, navigate }: { nav: Nav; navigate: Navigate 
               {items.map(row)}
             </List>
             {plugins.length > 0 && (
-              <Collapsible.Root open={showPlugins} onOpenChange={setPluginsOpen}>
-                <Collapsible.Trigger className="group focus-ring hair-t flex w-full items-center gap-1.5 px-3 py-2 text-left text-xs text-muted-fg hover:text-fg">
-                  <ChevronDown size={12} className="-rotate-90 group-data-[state=open]:rotate-0" />
-                  Plugin skills you never use (read-only) · {plugins.length}
+              <Collapsible.Root open={pluginsOpen} onOpenChange={setPluginsOpen}>
+                <Collapsible.Trigger className="group focus-ring hair-t flex w-full items-center gap-1.5 px-3 py-2 text-left text-xs hover:bg-muted">
+                  <ChevronDown size={12} className="-rotate-90 text-muted-fg group-data-[state=open]:rotate-0" />
+                  Plugin skills you never use (read-only){" "}
+                  <span className="text-muted-fg tabular-nums">· {plugins.length}</span>
                 </Collapsible.Trigger>
                 <Collapsible.Content>
                   <List label="Plugin skills you never use" value={selected?.key} onValueChange={select}>
@@ -201,6 +205,52 @@ export function TripupView({ tripup, nav, navigate }: { tripup: TripupDetail; na
   const [picked, setMember] = useState<string | null>(null);
   const member = picked ?? escalated.data?.member ?? fixableMembers(tripup)[0] ?? null;
   const groups = unusedSkillGroups(tripup);
+  // A roll-up fixed one skill at a time: the fix sits right under the skill picked, above the skills it can't fix.
+  const picker = (group: (typeof groups)[number]) => group.fixable && tripup.fixPerMember;
+  const fixPanel = (
+    <FixPanel
+      key={member ?? ""}
+      tripup={tripup}
+      member={tripup.fixPerMember ? member : null}
+      escalateFrom={escalateFrom}
+      // Keep the escalated member once escalation clears (its member resource goes away with it).
+      onEscalationDone={() => {
+        setMember(member);
+        navigate({ escalate: null });
+      }}
+      navigate={navigate}
+    />
+  );
+  const groupSection = (group: (typeof groups)[number]) =>
+    picker(group) ? (
+      <Section key={group.label} title={`${group.heading} · each is fixed on its own`}>
+        <RadioGroup.Root
+          className="ring-hair grid max-h-48 overflow-y-auto rounded-md"
+          aria-label="Skill to fix"
+          orientation="vertical"
+          value={member ?? ""}
+          onValueChange={setMember}
+        >
+          {group.members.map((m, i) => (
+            <RadioGroup.Item
+              key={m}
+              value={m}
+              className={`focus-ring px-2.5 py-1 text-left font-mono text-[11px] hover:bg-muted data-[state=checked]:bg-selected ${i > 0 ? "hair-t" : ""}`}
+            >
+              {tildify(m)}
+            </RadioGroup.Item>
+          ))}
+        </RadioGroup.Root>
+      </Section>
+    ) : (
+      <Section key={group.label} title={group.heading}>
+        <ul className="box m-0 grid max-h-40 list-none gap-0 overflow-y-auto">
+          {group.members.map((m) => (
+            <li key={m}>{tildify(m)}</li>
+          ))}
+        </ul>
+      </Section>
+    );
   return (
     <Detail>
       <DetailTitle
@@ -257,37 +307,9 @@ export function TripupView({ tripup, nav, navigate }: { tripup: TripupDetail; na
           </ul>
         </Section>
       )}
-      {groups.map((group) =>
-        group.fixable && tripup.fixPerMember ? (
-          <Section key={group.label} title={`${group.heading} · each is fixed on its own`}>
-            <RadioGroup.Root
-              className="ring-hair grid max-h-48 overflow-y-auto rounded-md"
-              aria-label="Skill to fix"
-              orientation="vertical"
-              value={member ?? ""}
-              onValueChange={setMember}
-            >
-              {group.members.map((m, i) => (
-                <RadioGroup.Item
-                  key={m}
-                  value={m}
-                  className={`focus-ring px-2.5 py-1 text-left font-mono text-[11px] hover:bg-muted data-[state=checked]:bg-selected ${i > 0 ? "hair-t" : ""}`}
-                >
-                  {tildify(m)}
-                </RadioGroup.Item>
-              ))}
-            </RadioGroup.Root>
-          </Section>
-        ) : (
-          <Section key={group.label} title={group.heading}>
-            <ul className="box m-0 grid max-h-40 list-none gap-0 overflow-y-auto">
-              {group.members.map((m) => (
-                <li key={m}>{tildify(m)}</li>
-              ))}
-            </ul>
-          </Section>
-        ),
-      )}
+      {groups.filter(picker).map(groupSection)}
+      {tripup.fixPerMember && fixPanel}
+      {groups.filter((group) => !picker(group)).map(groupSection)}
 
       {projects.length > 0 && (
         <Section title="Where it happens">
@@ -324,18 +346,7 @@ export function TripupView({ tripup, nav, navigate }: { tripup: TripupDetail; na
         </Section>
       )}
 
-      <FixPanel
-        key={member ?? ""}
-        tripup={tripup}
-        member={tripup.fixPerMember ? member : null}
-        escalateFrom={escalateFrom}
-        // Keep the escalated member once escalation clears (its member resource goes away with it).
-        onEscalationDone={() => {
-          setMember(member);
-          navigate({ escalate: null });
-        }}
-        navigate={navigate}
-      />
+      {!tripup.fixPerMember && fixPanel}
     </Detail>
   );
 }

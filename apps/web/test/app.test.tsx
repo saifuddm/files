@@ -153,7 +153,10 @@ describe("trip-ups", () => {
     expect(within(picker).getAllByRole("radio").map((r) => r.textContent)).toEqual(["~/.agents/skills/deploy"]);
     expect(within(picker).getByRole("radio").getAttribute("aria-checked")).toBe("true");
     expect(screen.getByText("~/.agents/skills/release").closest("[role=radiogroup]")).toBeNull();
-    await userEvent.click(await screen.findByRole("button", { name: "Generate fix" }));
+    // The button names the skill picked and sits right under the picker, above the skills it can't fix.
+    const generate = await screen.findByRole("button", { name: "Generate fix for deploy" });
+    expect(generate.compareDocumentPosition(screen.getByText("~/.agents/skills/release")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    await userEvent.click(generate);
     await waitFor(() => expect(client.fixPrompt).toHaveBeenCalledWith("u1", undefined, loadable));
   });
 
@@ -210,7 +213,7 @@ describe("trip-ups", () => {
     const plugin = (key: string, sessions: number) => summary({ ...readOnlyTripup, key, title: `plugin ${key}: skills unused`, sessions });
     const project = summary({ ...globalTripup, key: "p1", title: "Project trip-up", scope: { kind: "project", projectId: 1 }, sessions: 2 });
     const tripups = vi.fn(async () => [plugin("x1", 50), summary(globalTripup), plugin("x2", 40), project]);
-    renderApp(fakeClient({ tripups }));
+    const client = renderApp(fakeClient({ tripups }));
     const options = await rows("Trip-ups");
     await waitFor(() => expect(tripups).toHaveBeenCalledWith(undefined));
     expect(options.map((o) => o.textContent)).toEqual([expect.stringContaining("past the end"), expect.stringContaining("Project trip-up")]);
@@ -224,6 +227,14 @@ describe("trip-ups", () => {
       expect.stringContaining("plugin x1"),
       expect.stringContaining("plugin x2"),
     ]);
+    // Selecting a plugin roll-up doesn't pin the group open: it closes, and the detail stays.
+    await userEvent.click(screen.getByRole("radio", { name: /plugin x1/ }));
+    await waitFor(() => expect(client.tripup).toHaveBeenLastCalledWith("x1"));
+    const detail = (await screen.findByRole("heading", { level: 2 })).textContent;
+    await userEvent.click(group);
+    expect(group.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByRole("radiogroup", { name: "Plugin skills you never use" })).toBeNull();
+    expect(screen.getByRole("heading", { level: 2 }).textContent).toBe(detail);
     // Global skills is its own view, labeled as such.
     await userEvent.click(screen.getByRole("button", { name: "Scope" }));
     await userEvent.click(within(screen.getByRole("menu")).getByRole("menuitemradio", { name: /^Global skills/ }));

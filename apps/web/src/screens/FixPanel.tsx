@@ -168,7 +168,9 @@ export function FixPanel({
                       ? latest.status === "failed"
                         ? "Try again"
                         : "Generate another"
-                      : "Generate fix"}
+                      : member
+                        ? `Generate fix for ${member.split("/").filter(Boolean).at(-1)}`
+                        : "Generate fix"}
               </button>
             )}
           </div>
