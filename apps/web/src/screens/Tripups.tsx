@@ -1,12 +1,14 @@
 import { useEffect, useMemo, useState } from "react";
+import { ChevronDown } from "lucide-react";
+import { Collapsible, RadioGroup } from "radix-ui";
 import { fixableMembers, unusedSkillGroups, type Tripup, type TripupDetail } from "@tripup/contracts";
 import type { Nav, Navigate } from "../App.tsx";
-import { AGENT_LABEL, agentsLabel, ALL_SCOPE, apiScope, count, day, DETECTOR_LABEL, FILE_KIND_LABEL, plural, scopeTag, tildify } from "../format.ts";
-import { Icon } from "../icons.tsx";
+import { AGENT_LABEL, agentsLabel, ALL_SCOPE, count, day, DETECTOR_LABEL, FILE_KIND_LABEL, plural, scopeTag, tildify } from "../format.ts";
 import { useLive, useResource } from "../live.tsx";
-import { useDetectStatus, useScopes } from "../resources.ts";
+import { useDetectStatus, useScopes, useTripups } from "../resources.ts";
 import { scopeLabel } from "../Toolbar.tsx";
-import { Detail, DetailTitle, Failed, ListItem, ListPane, Loading, Notice, Section, Spinner } from "../ui.tsx";
+import { sweepMascot } from "../Mascot.tsx";
+import { Detail, DetailTitle, Failed, List, ListItem, ListPane, Loading, Notice, Section } from "../ui.tsx";
 import { FixPanel } from "./FixPanel.tsx";
 
 /** Fixable trip-ups first, then by sessions, findings, and recency. */
@@ -20,7 +22,7 @@ const NO_FIX_TAG = { read_only: "Read-only", manual_only: "Manual-only", not_fou
 
 export function TripupsScreen({ nav, navigate }: { nav: Nav; navigate: Navigate }) {
   const scopes = useScopes();
-  const list = useResource(`tripups:${nav.scope}`, (client) => client.tripups(apiScope(nav.scope)));
+  const list = useTripups(nav.scope);
   const sorted = useMemo(() => sortTripups(list.data ?? []), [list.data]);
   const items = sorted.filter((t) => !isReadOnlyRollup(t));
   const plugins = sorted.filter(isReadOnlyRollup);
@@ -36,8 +38,7 @@ export function TripupsScreen({ nav, navigate }: { nav: Nav; navigate: Navigate 
   const row = (tripup: Tripup) => (
     <ListItem
       key={tripup.key}
-      selected={tripup.key === selected?.key}
-      onSelect={() => navigate({ tripup: tripup.key })}
+      value={tripup.key}
       title={tripup.title}
       meta={
         <>
@@ -55,31 +56,35 @@ export function TripupsScreen({ nav, navigate }: { nav: Nav; navigate: Navigate 
     />
   );
 
+  const select = (key: string) => navigate({ tripup: key });
+
   return (
     <div className="grid h-full grid-cols-[300px_minmax(0,1fr)]">
-      <ListPane label="Trip-ups">
+      <ListPane>
         <DetectWaiting scope={nav.scope} navigate={navigate} />
         {list.error && !list.data ? (
-          <Failed error={list.error} retry={list.reload} />
+          <Failed error={list.error} retry={list.refetch} />
         ) : !list.data ? (
           <Loading what="trip-ups" />
         ) : sorted.length === 0 ? (
           <EmptyTripups scope={scopeLabel(nav.scope, scopes.data)} />
         ) : (
           <>
-            {items.map(row)}
+            <List label="Trip-ups" value={selected?.key} onValueChange={select}>
+              {items.map(row)}
+            </List>
             {plugins.length > 0 && (
-              <>
-                <button
-                  className="focus-ring hair-t flex w-full items-center gap-1.5 px-3 py-2 text-left text-xs text-muted-fg hover:text-fg"
-                  aria-expanded={showPlugins}
-                  onClick={() => setPluginsOpen((open) => !open)}
-                >
-                  <Icon name="chevron" size={12} className={showPlugins ? "" : "-rotate-90"} />
+              <Collapsible.Root open={showPlugins} onOpenChange={setPluginsOpen}>
+                <Collapsible.Trigger className="group focus-ring hair-t flex w-full items-center gap-1.5 px-3 py-2 text-left text-xs text-muted-fg hover:text-fg">
+                  <ChevronDown size={12} className="-rotate-90 group-data-[state=open]:rotate-0" />
                   Plugin skills you never use (read-only) · {plugins.length}
-                </button>
-                {showPlugins && plugins.map(row)}
-              </>
+                </Collapsible.Trigger>
+                <Collapsible.Content>
+                  <List label="Plugin skills you never use" value={selected?.key} onValueChange={select}>
+                    {plugins.map(row)}
+                  </List>
+                </Collapsible.Content>
+              </Collapsible.Root>
             )}
           </>
         )}
@@ -105,26 +110,29 @@ function DetectWaiting({ scope, navigate }: { scope: string; navigate: Navigate 
 
 function EmptyTripups({ scope }: { scope: string }) {
   const { sweep } = useLive();
-  if (sweep.running) {
+  const state = sweepMascot(sweep);
+  if (state === "reading" || state === "analysing") {
     return (
-      <Notice>
-        <span className="flex items-center gap-2" role="status">
-          <Spinner label="Reading sessions" />
-          Reading your sessions{sweep.total > 0 ? ` (${count(sweep.done)} of ${count(sweep.total)} files)` : ""}. Trip-ups show up here as soon as they are found.
+      <Notice mascot={state}>
+        <span role="status">
+          {state === "analysing"
+            ? "Looking for trip-ups in what was read."
+            : `Reading your sessions${sweep.total > 0 ? ` (${count(sweep.done)} of ${count(sweep.total)} files)` : ""}.`}{" "}
+          Trip-ups show up here as soon as they are found.
         </span>
       </Notice>
     );
   }
   return (
-    <Notice>
+    <Notice mascot="happy">
       No trip-ups in {scope}. Tripup checks every session once it has been idle for 30 minutes, so new trip-ups show up here as your agents work.
     </Notice>
   );
 }
 
 function TripupDetailPane({ tripupKey, nav, navigate }: { tripupKey: string; nav: Nav; navigate: Navigate }) {
-  const detail = useResource(`tripup:${tripupKey}`, (client) => client.tripup(tripupKey));
-  if (detail.error && !detail.data) return <Failed error={detail.error} retry={detail.reload} />;
+  const detail = useResource(["tripup", tripupKey], (client) => client.tripup(tripupKey));
+  if (detail.error && !detail.data) return <Failed error={detail.error} retry={detail.refetch} />;
   if (!detail.data) return <Loading what="the trip-up" />;
   return <TripupView tripup={detail.data} nav={nav} navigate={navigate} />;
 }
@@ -135,7 +143,7 @@ export function TripupView({ tripup, nav, navigate }: { tripup: TripupDetail; na
   const most = Math.max(1, ...projects.map((p) => p.sessions));
   const escalateFrom = nav.escalate?.key === tripup.key ? nav.escalate.from : null;
   // A roll-up fixed per member: escalation continues the failed fix's member, otherwise the first one agents can load.
-  const escalated = useResource(escalateFrom !== null && tripup.fixPerMember ? `fix:${escalateFrom}` : null, (client) => client.fix(escalateFrom!));
+  const escalated = useResource(escalateFrom !== null && tripup.fixPerMember ? ["fix", escalateFrom] : null, (client) => client.fix(escalateFrom!));
   const [picked, setMember] = useState<string | null>(null);
   const member = picked ?? escalated.data?.member ?? fixableMembers(tripup)[0] ?? null;
   const groups = unusedSkillGroups(tripup);
@@ -198,19 +206,23 @@ export function TripupView({ tripup, nav, navigate }: { tripup: TripupDetail; na
       {groups.map((group) =>
         group.fixable && tripup.fixPerMember ? (
           <Section key={group.label} title={`${group.heading} · each is fixed on its own`}>
-            <div className="ring-hair grid max-h-48 overflow-y-auto rounded-md" role="radiogroup" aria-label="Skill to fix">
+            <RadioGroup.Root
+              className="ring-hair grid max-h-48 overflow-y-auto rounded-md"
+              aria-label="Skill to fix"
+              orientation="vertical"
+              value={member ?? ""}
+              onValueChange={setMember}
+            >
               {group.members.map((m, i) => (
-                <button
+                <RadioGroup.Item
                   key={m}
-                  role="radio"
-                  aria-checked={m === member}
-                  onClick={() => setMember(m)}
-                  className={`focus-ring px-2.5 py-1 text-left font-mono text-[11px] ${i > 0 ? "hair-t" : ""} ${m === member ? "bg-selected" : "hover:bg-muted"}`}
+                  value={m}
+                  className={`focus-ring px-2.5 py-1 text-left font-mono text-[11px] hover:bg-muted data-[state=checked]:bg-selected ${i > 0 ? "hair-t" : ""}`}
                 >
                   {tildify(m)}
-                </button>
+                </RadioGroup.Item>
               ))}
-            </div>
+            </RadioGroup.Root>
           </Section>
         ) : (
           <Section key={group.label} title={group.heading}>
@@ -230,7 +242,7 @@ export function TripupView({ tripup, nav, navigate }: { tripup: TripupDetail; na
               <div key={project.projectId ?? "none"} className="grid grid-cols-[minmax(0,160px)_minmax(0,1fr)_32px] items-center gap-2.5 text-xs">
                 <span className="truncate font-mono text-[11px]">{project.name ?? "No project"}</span>
                 <span className="h-2 overflow-hidden rounded-sm bg-grid">
-                  <span className="block h-full bg-accent" style={{ width: `${(project.sessions / most) * 100}%` }} />
+                  <span data-grow className="block h-full origin-left bg-accent" style={{ width: `${(project.sessions / most) * 100}%` }} />
                 </span>
                 <span className="text-right text-muted-fg tabular-nums">{project.sessions}</span>
               </div>

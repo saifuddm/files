@@ -15,6 +15,8 @@ const renderApp = (client = fakeClient()) => {
   return client;
 };
 const openSection = async (name: string) => userEvent.click(await screen.findByRole("button", { name: new RegExp(`^${name}`) }));
+/** The rows of a list pane, by the list's label. */
+const rows = async (list: string) => within(await screen.findByRole("radiogroup", { name: list })).getAllByRole("radio");
 
 describe("core connection", () => {
   it("shows that the core is starting, then its failure with a restart", async () => {
@@ -44,7 +46,7 @@ describe("core connection", () => {
 describe("trip-ups", () => {
   it("lists trip-ups and shows the detail with the per-project breakdown and evidence", async () => {
     renderApp();
-    expect(await screen.findByRole("option", { name: /past the end of linear-autopilot/ })).toBeTruthy();
+    expect(await screen.findByRole("radio", { name: /past the end of linear-autopilot/ })).toBeTruthy();
     expect(await screen.findByText("Where it happens")).toBeTruthy();
     expect(screen.getByText("appear-automations")).toBeTruthy();
     expect(screen.getByText("$ sed -n '139,154p' SKILL.md")).toBeTruthy();
@@ -64,6 +66,15 @@ describe("trip-ups", () => {
     expect(screen.queryByText(/No trip-ups in/)).toBeNull();
   });
 
+  it("says it is looking for trip-ups once every file is read but the sweep is still detecting", async () => {
+    const idle = await fakeClient().status();
+    const detecting = { ...idle, sweep: { running: true, progress: { done: 2706, total: 2706 }, last: null, lastError: null } };
+    renderApp(fakeClient({ tripups: vi.fn(async () => []), status: vi.fn(async () => detecting) }));
+    expect(await screen.findByText(/Looking for trip-ups in what was read/)).toBeTruthy();
+    expect(screen.getByText("Looking for trip-ups…")).toBeTruthy();
+    expect(screen.queryByText(/2,706 of 2,706/)).toBeNull();
+  });
+
   it("shows a loading state, then an error with a retry", async () => {
     let fail = true;
     const tripups = vi.fn(async () => {
@@ -75,7 +86,7 @@ describe("trip-ups", () => {
     expect((await screen.findByRole("alert")).textContent).toMatch(/cannot reach the Tripup core/);
     fail = false;
     await userEvent.click(screen.getByRole("button", { name: "Try again" }));
-    expect(await screen.findByRole("option", { name: /past the end/ })).toBeTruthy();
+    expect(await screen.findByRole("radio", { name: /past the end/ })).toBeTruthy();
   });
 
   it("shows the exact prompt before the first send and acknowledges what was shown", async () => {
@@ -160,7 +171,7 @@ describe("trip-ups", () => {
     expect(await screen.findByText(/Every skill here is manual-only: agents never load them on their own, so there is nothing to fix/)).toBeTruthy();
     expect(screen.getByText(/^Manual-only \(2\): you have to invoke these yourself/)).toBeTruthy();
     expect(screen.queryByText(/Agents can load these/)).toBeNull();
-    expect(screen.queryByRole("radiogroup")).toBeNull();
+    expect(screen.queryByRole("radiogroup", { name: "Skill to fix" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Generate fix" })).toBeNull();
   });
 
@@ -179,14 +190,14 @@ describe("trip-ups", () => {
     });
     const plugin = summary({ ...readOnlyTripup, key: "x1", title: "plugin x1: skills unused" });
     renderApp(fakeClient({ tripups: vi.fn(async () => [manual, plugin, summary(globalTripup)]) }));
-    const options = await screen.findAllByRole("option");
+    const options = await rows("Trip-ups");
     // Fixable first, then the manual-only roll-up; the plugin roll-up stays in the collapsed read-only group.
     expect(options.map((o) => o.textContent)).toEqual([expect.stringContaining("past the end"), expect.stringContaining("(2 manual-only)")]);
     expect(within(options[1]!).getByText("Manual-only")).toBeTruthy();
     expect(within(options[1]!).queryByText("Read-only")).toBeNull();
     const group = screen.getByRole("button", { name: /Plugin skills you never use \(read-only\) · 1/ });
     await userEvent.click(group);
-    const plugins = screen.getAllByRole("option").find((o) => o.textContent?.includes("plugin x1"))!;
+    const plugins = (await rows("Plugin skills you never use")).find((o) => o.textContent?.includes("plugin x1"))!;
     expect(within(plugins).getByText("Read-only")).toBeTruthy();
     expect(within(plugins).queryByText("Manual-only")).toBeNull();
   });
@@ -196,14 +207,14 @@ describe("trip-ups", () => {
     const project = summary({ ...globalTripup, key: "p1", title: "Project trip-up", scope: { kind: "project", projectId: 1 }, sessions: 2 });
     const tripups = vi.fn(async () => [plugin("x1", 50), summary(globalTripup), plugin("x2", 40), project]);
     renderApp(fakeClient({ tripups }));
-    const options = await screen.findAllByRole("option");
+    const options = await rows("Trip-ups");
     await waitFor(() => expect(tripups).toHaveBeenCalledWith(undefined));
     expect(options.map((o) => o.textContent)).toEqual([expect.stringContaining("past the end"), expect.stringContaining("Project trip-up")]);
     expect(options[1]!.textContent).toContain("Project: Backbone");
     const group = screen.getByRole("button", { name: /Plugin skills you never use \(read-only\) · 2/ });
     expect(group.getAttribute("aria-expanded")).toBe("false");
     await userEvent.click(group);
-    expect(screen.getAllByRole("option").map((o) => o.textContent)).toEqual([
+    expect([...(await rows("Trip-ups")), ...(await rows("Plugin skills you never use"))].map((o) => o.textContent)).toEqual([
       expect.stringContaining("past the end"),
       expect.stringContaining("Project trip-up"),
       expect.stringContaining("plugin x1"),
@@ -222,6 +233,16 @@ describe("trip-ups", () => {
     await userEvent.click(within(screen.getByRole("menu")).getByRole("menuitemradio", { name: /Backbone/ }));
     await waitFor(() => expect(client.tripups).toHaveBeenCalledWith("project:1"));
     expect(screen.getByRole("button", { name: "Scope" }).textContent).toContain("Backbone");
+  });
+
+  it("opens the command bar with ⌘K and goes where the picked command says", async () => {
+    renderApp();
+    await screen.findByRole("radio", { name: /past the end/ });
+    await userEvent.keyboard("{Meta>}k{/Meta}");
+    await userEvent.type(await screen.findByPlaceholderText(/^Search trip-ups/), "settings");
+    await userEvent.keyboard("{Enter}");
+    expect(await screen.findByText("Write fixes")).toBeTruthy();
+    expect(screen.queryByPlaceholderText(/^Search trip-ups/)).toBeNull();
   });
 });
 
@@ -365,12 +386,12 @@ describe("skills and docs", () => {
     });
     renderApp(fakeClient({ usage: vi.fn(async () => [documentUsage(), project]) }));
     await openSection("Skills and docs");
-    const list = await screen.findByRole("option", { name: /~\/\.claude\/skills\/pr-board\/SKILL\.md/ });
+    const list = await screen.findByRole("radio", { name: /~\/\.claude\/skills\/pr-board\/SKILL\.md/ });
     // In All, a project document names its project.
-    expect(screen.getByRole("option", { name: /^AGENTS\.md/ }).textContent).toContain("Project: Backbone");
+    expect(screen.getByRole("radio", { name: /^AGENTS\.md/ }).textContent).toContain("Project: Backbone");
     await userEvent.click(list);
     expect((await screen.findByRole("heading", { level: 2 })).textContent).toBe("~/.claude/skills/pr-board/SKILL.md");
-    await userEvent.click(screen.getByRole("option", { name: /^AGENTS\.md/ }));
+    await userEvent.click(screen.getByRole("radio", { name: /^AGENTS\.md/ }));
     await waitFor(() => expect(screen.getByRole("heading", { level: 2 }).textContent).toBe("AGENTS.md"));
   });
 
@@ -419,7 +440,7 @@ describe("files and file trip-ups", () => {
 
   it("shows why you corrected the agent: what you wrote, the line it read, and why it misled it", async () => {
     renderApp(fakeClient({ tripups: vi.fn(async () => [summary(misled)]), tripup: vi.fn(async () => misled) }));
-    const row = await screen.findByRole("option", { name: /corrected after reading docs\/setup\.md/ });
+    const row = await screen.findByRole("radio", { name: /corrected after reading docs\/setup\.md/ });
     expect(row.textContent).toContain("Misled by file");
     expect(row.textContent).toContain("Docs");
     expect(await screen.findByText("Why you corrected the agent (1)")).toBeTruthy();
@@ -449,18 +470,18 @@ describe("files and file trip-ups", () => {
     const client = renderApp(fakeClient({ files, tripups: vi.fn(async () => [summary(misled)]), tripup: vi.fn(async () => misled) }));
     await openSection("Files");
     await userEvent.click(await screen.findByRole("button", { name: /Backbone/ }));
-    const options = await screen.findAllByRole("option");
+    const options = await rows("Files");
     expect(options.map((o) => o.textContent)).toEqual([expect.stringContaining("docs/setup.md2 corrections"), expect.stringContaining("src/db.ts")]);
     expect(client.files).toHaveBeenCalledWith("project:1", undefined);
     expect((await screen.findByRole("heading", { level: 2 })).textContent).toBe("docs/setup.md");
 
     await userEvent.click(screen.getByRole("radio", { name: "Code" }));
     await waitFor(() => expect(client.files).toHaveBeenCalledWith("project:1", "code"));
-    await waitFor(() => expect(screen.getAllByRole("option").map((o) => o.textContent)).toEqual([expect.stringContaining("src/db.ts")]));
+    await waitFor(async () => expect((await rows("Files")).map((o) => o.textContent)).toEqual([expect.stringContaining("src/db.ts")]));
     expect(await screen.findByText("No correction traced a mistake back to this file.")).toBeTruthy();
 
     await userEvent.click(screen.getByRole("radio", { name: "All" }));
-    await userEvent.click(await screen.findByRole("option", { name: /docs\/setup\.md/ }));
+    await userEvent.click(await screen.findByRole("radio", { name: /docs\/setup\.md/ }));
     await userEvent.click(await screen.findByRole("button", { name: "See why and fix it" }));
     expect(await screen.findByText("Why you corrected the agent (1)")).toBeTruthy();
   });

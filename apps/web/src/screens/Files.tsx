@@ -1,11 +1,12 @@
 import { useEffect, useState } from "react";
+import { ToggleGroup } from "radix-ui";
 import { FileKind, type Agent, type FileUsage } from "@tripup/contracts";
 import type { Nav, Navigate } from "../App.tsx";
 import { AGENT_LABEL, ago, count, FILE_KIND_LABEL, plural } from "../format.ts";
 import { useResource } from "../live.tsx";
 import { useScopes } from "../resources.ts";
 import { scopeLabel } from "../Toolbar.tsx";
-import { Detail, DetailTitle, Failed, ListItem, ListPane, Loading, Notice, Section } from "../ui.tsx";
+import { Detail, DetailTitle, Failed, List, ListItem, ListPane, Loading, Notice, Section } from "../ui.tsx";
 import { AgentBar } from "./Usage.tsx";
 
 /**
@@ -17,7 +18,7 @@ export function FilesScreen({ nav, navigate }: { nav: Nav; navigate: Navigate })
   const scopes = useScopes();
   const [kind, setKind] = useState<FileKind | null>(null);
   const project = nav.scope.startsWith("project:");
-  const files = useResource(project ? `files:${nav.scope}:${kind ?? "all"}` : null, (client) => client.files(nav.scope, kind ?? undefined));
+  const files = useResource(project ? ["files", nav.scope, kind] : null, (client) => client.files(nav.scope, kind ?? undefined));
   const list = files.data ?? [];
   const selected = list.find((f) => f.relPath === nav.file) ?? list[0] ?? null;
 
@@ -44,22 +45,27 @@ export function FilesScreen({ nav, navigate }: { nav: Nav; navigate: Navigate })
 
   return (
     <div className="grid h-full grid-cols-[300px_minmax(0,1fr)]">
-      <ListPane label="Files">
-        <div className="hair-b flex flex-wrap gap-1 px-3 py-2" role="radiogroup" aria-label="File kind">
-          {[null, ...FileKind.options].map((option) => (
-            <button
-              key={option ?? "all"}
-              role="radio"
-              aria-checked={kind === option}
-              onClick={() => setKind(option)}
-              className={`focus-ring rounded-md px-1.5 py-0.5 text-[11px] ${kind === option ? "bg-selected text-fg" : "text-muted-fg hover:text-fg"}`}
+      <ListPane>
+        <ToggleGroup.Root
+          type="single"
+          className="hair-b flex flex-wrap gap-1 px-3 py-2"
+          aria-label="File kind"
+          value={kind ?? "all"}
+          // A single toggle group lets the pressed item be turned off; a filter always has one.
+          onValueChange={(value) => value && setKind(value === "all" ? null : (value as FileKind))}
+        >
+          {["all", ...FileKind.options].map((option) => (
+            <ToggleGroup.Item
+              key={option}
+              value={option}
+              className="focus-ring rounded-md px-1.5 py-0.5 text-[11px] text-muted-fg hover:text-fg data-[state=on]:bg-selected data-[state=on]:text-fg"
             >
-              {option ? FILE_KIND_LABEL[option] : "All"}
-            </button>
+              {option === "all" ? "All" : FILE_KIND_LABEL[option as FileKind]}
+            </ToggleGroup.Item>
           ))}
-        </div>
+        </ToggleGroup.Root>
         {files.error && !files.data ? (
-          <Failed error={files.error} retry={files.reload} />
+          <Failed error={files.error} retry={files.refetch} />
         ) : !files.data ? (
           <Loading what="files" />
         ) : list.length === 0 ? (
@@ -67,11 +73,11 @@ export function FilesScreen({ nav, navigate }: { nav: Nav; navigate: Navigate })
             No {kind ? `${FILE_KIND_LABEL[kind].toLowerCase()} ` : ""}files read or edited by agents in {scopeLabel(nav.scope, scopes.data)} yet.
           </Notice>
         ) : (
-          list.map((file) => (
+          <List label="Files" value={selected?.relPath} onValueChange={(file) => navigate({ file })}>
+          {list.map((file) => (
             <ListItem
               key={file.relPath}
-              selected={file.relPath === selected?.relPath}
-              onSelect={() => navigate({ file: file.relPath })}
+              value={file.relPath}
               title={<span className="font-mono text-[11px] break-all">{file.relPath}</span>}
               meta={
                 <>
@@ -85,10 +91,11 @@ export function FilesScreen({ nav, navigate }: { nav: Nav; navigate: Navigate })
                 </>
               }
             />
-          ))
+          ))}
+          </List>
         )}
       </ListPane>
-      {selected ? <FileView file={selected} navigate={navigate} /> : <div />}
+      {selected ? <FileView key={selected.relPath} file={selected} navigate={navigate} /> : <div />}
     </div>
   );
 }

@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { RadioGroup, ToggleGroup } from "radix-ui";
 import { Agent, Effort, ProviderId, type PromptPreview, type ProviderRole, type ProviderStatus, type Settings, type SettingsPatch } from "@tripup/contracts";
 import { AGENT_LABEL, PROVIDER_LABEL } from "../format.ts";
 import { useLive } from "../live.tsx";
@@ -22,6 +23,9 @@ const ROLES: Array<{ role: ProviderRole; title: string; sub: string; none: strin
 ];
 
 const WINDOWS = [14, 30, 60, 90];
+
+/** The radio value for "no provider". */
+const NONE = "none";
 
 function statusLine(status: ProviderStatus | undefined): { text: string; ready: boolean } {
   if (!status) return { text: "Checking…", ready: false };
@@ -51,7 +55,7 @@ export function SettingsScreen() {
     }
   };
 
-  if (settings.error && !settings.data) return <Failed error={settings.error} retry={settings.reload} />;
+  if (settings.error && !settings.data) return <Failed error={settings.error} retry={settings.refetch} />;
   if (!settings.data) return <Loading what="settings" />;
   const s = settings.data;
 
@@ -64,35 +68,29 @@ export function SettingsScreen() {
               <h2 className="m-0 text-[13px] font-medium">{title}</h2>
               <p className="m-0 max-w-[64ch] text-xs text-pretty text-muted-fg">{sub}</p>
             </div>
-            <div className="grid grid-cols-[repeat(auto-fit,minmax(140px,1fr))] gap-2" role="radiogroup" aria-label={`${title}: provider`}>
+            <RadioGroup.Root
+              className="grid grid-cols-[repeat(auto-fit,minmax(140px,1fr))] gap-2"
+              aria-label={`${title}: provider`}
+              value={s[role].provider ?? NONE}
+              onValueChange={(value) => save({ [role]: { provider: value === NONE ? null : (value as ProviderId), model: null } })}
+            >
               {ProviderId.options.map((id) => {
                 const status = providers.data?.find((p) => p.id === id);
                 const line = providers.error ? { text: "Status unavailable", ready: true } : statusLine(status);
                 return (
                   <ProviderCard
                     key={id}
+                    value={id}
                     label={PROVIDER_LABEL[id]}
                     line={line.text}
                     ready={line.ready}
                     title={status?.detail ?? undefined}
-                    selected={s[role].provider === id}
                     disabled={saving || (!line.ready && s[role].provider !== id)}
-                    onSelect={() => save({ [role]: { provider: id, model: null } })}
                   />
                 );
               })}
-              {none && (
-                <ProviderCard
-                  label={none}
-                  line="Off"
-                  ready
-                  neutral
-                  selected={s[role].provider === null}
-                  disabled={saving}
-                  onSelect={() => save({ [role]: { provider: null, model: null } })}
-                />
-              )}
-            </div>
+              {none && <ProviderCard value={NONE} label={none} line="Off" ready neutral disabled={saving} />}
+            </RadioGroup.Root>
             <RoleOptions role={role} settings={s} saving={saving} save={save} />
             {role === "detect" && <DetectConsent />}
           </div>
@@ -139,22 +137,20 @@ export function SettingsScreen() {
   );
 }
 
-function ProviderCard(props: { label: string; line: string; ready: boolean; neutral?: boolean; title?: string; selected: boolean; disabled: boolean; onSelect: () => void }) {
+function ProviderCard(props: { value: string; label: string; line: string; ready: boolean; neutral?: boolean; title?: string; disabled: boolean }) {
   return (
-    <button
-      role="radio"
-      aria-checked={props.selected}
+    <RadioGroup.Item
+      value={props.value}
       disabled={props.disabled}
       title={props.title}
-      onClick={props.onSelect}
-      className={`focus-ring grid gap-0.5 rounded-lg bg-bg px-2.5 py-2 text-left ${props.selected ? "shadow-[0_0_0_1.5px_var(--accent)]" : "ring-hair"} ${props.disabled && !props.selected ? "opacity-60" : ""}`}
+      className="focus-ring ring-hair grid gap-0.5 rounded-lg bg-bg px-2.5 py-2 text-left data-[state=checked]:shadow-[0_0_0_1.5px_var(--accent)] data-[state=unchecked]:data-disabled:opacity-60"
     >
       <span className={`flex items-center gap-1.5 text-xs ${props.ready ? "" : "text-muted-fg"}`}>
         <Dot tone={props.ready && !props.neutral ? "success" : "neutral"} />
         {props.label}
       </span>
       <span className="truncate text-[11px] leading-4 text-muted-fg">{props.line}</span>
-    </button>
+    </RadioGroup.Item>
   );
 }
 
@@ -185,20 +181,25 @@ function RoleOptions({ role, settings, saving, save }: { role: ProviderRole; set
       </label>
       {models.error && <span className="text-[11px] text-danger">{models.error.message}</span>}
       {cli && role === "fix" && (
-        <span className="ring-hair inline-flex rounded-md p-px" role="radiogroup" aria-label="Effort">
+        <ToggleGroup.Root
+          type="single"
+          className="ring-hair inline-flex rounded-md p-px"
+          aria-label="Effort"
+          value={settings.effort}
+          disabled={saving}
+          // A single toggle group lets the pressed item be turned off; effort always has a value.
+          onValueChange={(effort) => effort && save({ effort: effort as Effort })}
+        >
           {Effort.options.map((effort) => (
-            <button
+            <ToggleGroup.Item
               key={effort}
-              role="radio"
-              aria-checked={settings.effort === effort}
-              disabled={saving}
-              onClick={() => save({ effort })}
-              className={`focus-ring rounded-[5px] px-2.5 py-0.5 text-xs ${settings.effort === effort ? "bg-selected text-fg" : "text-muted-fg hover:text-fg"}`}
+              value={effort}
+              className="focus-ring rounded-[5px] px-2.5 py-0.5 text-xs text-muted-fg hover:text-fg data-[state=on]:bg-selected data-[state=on]:text-fg"
             >
               {effort[0]!.toUpperCase() + effort.slice(1)}
-            </button>
+            </ToggleGroup.Item>
           ))}
-        </span>
+        </ToggleGroup.Root>
       )}
       <span className="text-[11px] text-muted-fg">{!cli ? "Runs on this Mac; nothing leaves it." : role === "fix" ? "Effort applies to every Claude Code and Codex run." : "Uses the effort set for fixes below."}</span>
     </div>

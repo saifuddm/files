@@ -1,9 +1,10 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { APPLICABLE_FIX_KINDS, type FixProposal, type PromptPreview, type TripupDetail } from "@tripup/contracts";
 import type { Navigate } from "../App.tsx";
 import { day, FIX_KIND_LABEL, PROVIDER_LABEL, scopeKeyOf, tildify } from "../format.ts";
 import { useLive, useResource } from "../live.tsx";
-import { Diff, Section, Spinner } from "../ui.tsx";
+import { Mascot } from "../Mascot.tsx";
+import { Diff, Section } from "../ui.tsx";
 
 type Busy = "prompt" | "generate" | "apply" | "revert" | null;
 
@@ -25,18 +26,13 @@ export function FixPanel({
   navigate: Navigate;
 }) {
   const { client, refresh } = useLive();
-  const fixes = useResource(tripup.applicable ? `fixes:${tripup.key}` : null, (c) => c.fixes(tripup.key));
+  const fixes = useResource(tripup.applicable ? ["fixes", tripup.key] : null, (c) => c.fixes(tripup.key), {
+    // Completion normally arrives as a fix_updated event; while one is generating, poll too in case it was missed.
+    refetchInterval: (query) => (query.state.data?.some((fix) => fix.status === "generating") ? FIX_POLL_MS : false),
+  });
   const latest =
     fixes.data?.filter((fix) => fix.member === member).reduce<FixProposal | null>((best, fix) => (!best || fix.id > best.id ? fix : best), null) ?? null;
   const target = member ?? undefined;
-  // Completion normally arrives as a fix_updated event; while generating, poll too in case it was missed.
-  const pollId = latest?.status === "generating" ? latest.id : null;
-  const reloadFixes = fixes.reload;
-  useEffect(() => {
-    if (pollId === null) return;
-    const timer = setInterval(reloadFixes, FIX_POLL_MS);
-    return () => clearInterval(timer);
-  }, [pollId, reloadFixes]);
   const [preview, setPreview] = useState<PromptPreview | null>(null);
   const [busy, setBusy] = useState<Busy>(null);
   const [error, setError] = useState<string | null>(null);
@@ -108,8 +104,8 @@ export function FixPanel({
         {preview ? (
           <PromptConsent preview={preview} busy={busy !== null} onSend={() => acknowledgeAndGenerate(preview)} onCancel={() => setPreview(null)} />
         ) : generating ? (
-          <p className="m-0 flex items-center gap-2 text-xs text-muted-fg" role="status">
-            <Spinner label="Generating a fix" />
+          <p className="m-0 flex items-center gap-3 text-xs text-muted-fg" role="status">
+            <Mascot state="processing" size={64} />
             Writing a fix{latest?.status === "generating" ? ` with ${by}` : ""}… This can take a few minutes.
           </p>
         ) : shown ? (

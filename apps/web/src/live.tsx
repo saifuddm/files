@@ -1,10 +1,11 @@
-import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
+import { QueryClient, QueryClientProvider, skipToken, useQuery, type QueryKey, type UseQueryOptions } from "@tanstack/react-query";
 import type { ApiClient, CoreEvent } from "@tripup/contracts";
 
 /**
- * The UI's connection to the core: the typed client, and a revision that changes whenever the
- * core reports a change on `/v1/events` (sweep done, fix updated, settings updated). Every
- * resource refetches quietly when the revision changes, so screens stay live without polling.
+ * The UI's connection to the core: the typed client, a TanStack Query cache, and the sweep state.
+ * Whenever the core reports a change on `/v1/events` (sweep done, fix updated, settings updated),
+ * every live query is invalidated and refetches quietly, so screens stay live without polling.
  */
 
 export interface SweepState {
@@ -17,9 +18,8 @@ export interface SweepState {
 
 interface Live {
   client: ApiClient;
-  revision: number;
   sweep: SweepState;
-  /** Bumps the revision (after a mutation this UI made). */
+  /** Refetches every live query (after a mutation this UI made). */
   refresh(): void;
 }
 
@@ -28,9 +28,14 @@ const LiveContext = createContext<Live | null>(null);
 const RECONNECT_MS = [500, 1000, 2000, 5000];
 
 export function LiveProvider({ client, children }: { client: ApiClient; children: ReactNode }) {
-  const [revision, setRevision] = useState(0);
+  // Freshness comes from core events, so data never goes stale on a timer or window focus. A failed
+  // load shows its error and a retry at once: the core is local, so retrying silently only delays it.
+  const queries = useMemo(
+    () => new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false } } }),
+    [client],
+  );
   const [sweep, setSweep] = useState<SweepState>({ running: false, done: 0, total: 0, lastDoneAt: null, error: null });
-  const refresh = useCallback(() => setRevision((r) => r + 1), []);
+  const refresh = useCallback(() => void queries.invalidateQueries({ predicate: (query) => query.meta?.live !== false }), [queries]);
 
   useEffect(() => {
     const abort = new AbortController();
@@ -96,7 +101,11 @@ export function LiveProvider({ client, children }: { client: ApiClient; children
     return () => abort.abort();
   }, [client, refresh]);
 
-  return <LiveContext.Provider value={{ client, revision, sweep, refresh }}>{children}</LiveContext.Provider>;
+  return (
+    <QueryClientProvider client={queries}>
+      <LiveContext.Provider value={{ client, sweep, refresh }}>{children}</LiveContext.Provider>
+    </QueryClientProvider>
+  );
 }
 
 export function useLive(): Live {
@@ -105,55 +114,21 @@ export function useLive(): Live {
   return live;
 }
 
-export interface Resource<T> {
-  data: T | undefined;
-  error: Error | null;
-  loading: boolean;
-  reload(): void;
-}
-
 /**
- * Loads `load(client)` and reloads it when `key` or the live revision changes. A new key clears
- * the data (a different thing is loading); a revision change keeps showing the old data until the
- * new data arrives. `key: null` loads nothing.
+ * Loads `load(client)` with TanStack Query under `key`. A new key starts empty (a different thing is
+ * loading); a refresh keeps showing the old data until the new data arrives. `key: null` loads nothing.
+ * `live: false` keeps a query out of refreshes: provider status runs the CLIs, so it loads once.
  */
-export function useResource<T>(key: string | null, load: (client: ApiClient) => Promise<T>, options: { live?: boolean } = {}): Resource<T> {
-  const live = useLive();
-  const client = live.client;
-  // Resources that are expensive to compute (provider status runs the CLIs) skip live reloads.
-  const revision = options.live === false ? 0 : live.revision;
-  const [state, setState] = useState<{ key: string | null; data: T | undefined; error: Error | null; loading: boolean }>({
-    key,
-    data: undefined,
-    error: null,
-    loading: key !== null,
+export function useResource<T>(
+  key: QueryKey | null,
+  load: (client: ApiClient) => Promise<T>,
+  options: { live?: boolean; refetchInterval?: UseQueryOptions<T>["refetchInterval"] } = {},
+) {
+  const { client } = useLive();
+  return useQuery({
+    queryKey: key ?? ["none"],
+    queryFn: key === null ? skipToken : () => load(client),
+    meta: { live: options.live !== false },
+    refetchInterval: options.refetchInterval,
   });
-  const [nonce, setNonce] = useState(0);
-  const loadRef = useRef(load);
-  loadRef.current = load;
-
-  useEffect(() => {
-    if (key === null) {
-      setState({ key, data: undefined, error: null, loading: false });
-      return;
-    }
-    let current = true;
-    setState((s) => (s.key === key ? { ...s, loading: true } : { key, data: undefined, error: null, loading: true }));
-    loadRef.current(client).then(
-      (data) => current && setState({ key, data, error: null, loading: false }),
-      (error: unknown) =>
-        current && setState((s) => ({ key, data: s.key === key ? s.data : undefined, error: error instanceof Error ? error : new Error(String(error)), loading: false })),
-    );
-    return () => {
-      current = false;
-    };
-  }, [client, key, revision, nonce]);
-
-  const stale = state.key !== key;
-  return {
-    data: stale ? undefined : state.data,
-    error: stale ? null : state.error,
-    loading: stale ? key !== null : state.loading,
-    reload: useCallback(() => setNonce((n) => n + 1), []),
-  };
 }
