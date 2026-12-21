@@ -181,6 +181,17 @@ export class CatalogIndex {
     const rel = relative(place.root, path);
     return rel === "" || rel.startsWith("..") || isAbsolute(rel) ? null : rel;
   }
+
+  /**
+   * `path` relative to the session's root, else (a worktree session reading the main checkout by its
+   * absolute path) to the project's root: one file whichever checkout the session read it in.
+   */
+  relToProject(path: string, place: SessionPlace): string | null {
+    const rel = this.relToRoot(path, place);
+    if (rel !== null || place.projectId === null) return rel;
+    const projectRoot = this.projectRoot(place.projectId);
+    return projectRoot && projectRoot !== place.root ? this.relToRoot(path, { projectId: place.projectId, root: projectRoot }) : null;
+  }
 }
 
 /** Documents found only in a worktree carry no skill_dir: it is `<project root>/<…>/skills/<name>`. */

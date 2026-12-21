@@ -11,11 +11,11 @@ export const MAX_FILES = 1000;
 export function fileUsage(db: Db, projectId: number, kind: FileKind | null = null): FileUsage[] {
   const touches = db
     .prepare(
-      `SELECT ft.rel_path, s.agent, ft.kind, count(*) AS n, max(e.ts) AS last
+      `SELECT ft.rel_path, s.agent, ft.kind, count(*) AS n, min(e.ts) AS first, max(e.ts) AS last
        FROM file_touches ft JOIN sessions s ON s.id = ft.session_id JOIN events e ON e.id = ft.event_id
        WHERE ft.project_id = ? GROUP BY ft.rel_path, s.agent, ft.kind`,
     )
-    .all(projectId) as Array<{ rel_path: string; agent: Agent; kind: "read" | "edit"; n: number; last: string }>;
+    .all(projectId) as Array<{ rel_path: string; agent: Agent; kind: "read" | "edit"; n: number; first: string; last: string }>;
   const sessions = new Map(
     (db.prepare("SELECT rel_path, count(DISTINCT session_id) AS n FROM file_touches WHERE project_id = ? GROUP BY rel_path").all(projectId) as Array<{ rel_path: string; n: number }>).map(
       (row) => [row.rel_path, row.n],
@@ -42,6 +42,7 @@ export function fileUsage(db: Db, projectId: number, kind: FileKind | null = nul
         reads: 0,
         edits: 0,
         sessions: sessions.get(row.rel_path) ?? 0,
+        firstTouched: row.first,
         lastTouched: row.last,
         byAgent: {},
         blamed: blamed.get(row.rel_path) ?? 0,
@@ -53,6 +54,7 @@ export function fileUsage(db: Db, projectId: number, kind: FileKind | null = nul
     if (row.kind === "read") file.reads += row.n;
     else file.edits += row.n;
     file.byAgent[row.agent] = (file.byAgent[row.agent] ?? 0) + row.n;
+    if (row.first < file.firstTouched) file.firstTouched = row.first;
     if (row.last > file.lastTouched) file.lastTouched = row.last;
   }
   return [...files.values()]

@@ -194,10 +194,13 @@ export type SectionUsage = z.infer<typeof SectionUsage>;
 
 export const DocumentUsage = z.object({
   document: TripupDocument.extend({ scope: Scope, kind: z.enum(["instructions", "skill_file"]) }),
-  /** Touches: reads, searches, commands naming the file, and skill loads of a SKILL.md. */
+  /** Touches, by sessions in any project: reads, edits, searches, commands naming the file, and skill loads of a SKILL.md. */
   touches: z.number().int(),
+  /** Reads of the file itself that read it (not of a missing file, nor failed): the reads Files counts. */
   reads: z.number().int(),
+  /** Sessions with any touch. */
   sessions: z.number().int(),
+  firstTouched: z.string().nullable(),
   lastTouched: z.string().nullable(),
   /** Touch counts by agent; the share per agent is the agent skew column. */
   byAgent: z.partialRecord(Agent, z.number().int()),
@@ -230,11 +233,14 @@ export const FileUsage = z.object({
   /** Relative to the project root. */
   relPath: z.string(),
   kind: FileKind,
-  /** Touches (one per tool call): reads + edits. */
+  /** Touches (one per tool call) by the project's sessions: reads + edits. */
   touches: z.number().int(),
+  /** Reads that read the file (not of a missing file, nor failed): the reads Skills and docs counts. */
   reads: z.number().int(),
   edits: z.number().int(),
+  /** Sessions that read or edited it. */
   sessions: z.number().int(),
+  firstTouched: z.string(),
   lastTouched: z.string(),
   byAgent: z.partialRecord(Agent, z.number().int()),
   /** Corrections whose classifier named this file as what misled the agent. */

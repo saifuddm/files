@@ -4,10 +4,18 @@ import { scopeFilter } from "./query.ts";
 import { VERSION_SEEN_SQL } from "./versions.ts";
 
 /**
+ * A read that read something: its result does not say the file is missing or failed. Skills and docs,
+ * Files (detect/detectors.ts, file touches), and follow-up count only these as reads, so the same
+ * file has the same reads everywhere. SQL expression over `e` (events).
+ */
+export const READ_SUCCEEDED_SQL = "(e.result_evidence IS NULL OR e.result_evidence NOT IN ('missing', 'error'))";
+
+/**
  * Skills and docs (docs/ARCHITECTURE.md, UI): touches per document and agent, and reads per
  * section of the current version. The share of touches per agent is the agent skew column.
  * Read-only documents (plugins, synced) are listed only when something touched them. Reads are
- * direct reads of the document (not reads of other files in its skill). The section heatmap is of
+ * direct reads of the document that succeeded (not reads of other files in its skill, nor reads of
+ * a missing file or that failed), by any session. The section heatmap is of
  * the version on disk now, so it counts the exact reads of that version, plus exact reads of an
  * unknown version (before Tripup first observed the file) when no change has been observed since;
  * `readMapping` accounts for every read the sections leave out.
@@ -32,10 +40,10 @@ export function documentUsage(db: Db, scope: Scope | null): DocumentUsage[] {
   }>;
   const touches = db
     .prepare(
-      `SELECT t.document_id, s.agent, count(*) AS touches, sum(e.kind = 'read' AND t.direct = 1) AS reads, max(e.ts) AS last
+      `SELECT t.document_id, s.agent, count(*) AS touches, sum(e.kind = 'read' AND t.direct = 1 AND ${READ_SUCCEEDED_SQL}) AS reads, min(e.ts) AS first, max(e.ts) AS last
        FROM document_touches t JOIN events e ON e.id = t.event_id JOIN sessions s ON s.id = t.session_id GROUP BY t.document_id, s.agent`,
     )
-    .all() as Array<{ document_id: number; agent: Agent; touches: number; reads: number; last: string }>;
+    .all() as Array<{ document_id: number; agent: Agent; touches: number; reads: number; first: string; last: string }>;
   const sessions = new Map(
     (db.prepare("SELECT document_id, count(DISTINCT session_id) AS n FROM document_touches GROUP BY document_id").all() as Array<{ document_id: number; n: number }>).map(
       (row) => [row.document_id, row.n],
@@ -58,7 +66,7 @@ export function documentUsage(db: Db, scope: Scope | null): DocumentUsage[] {
      FROM (SELECT e.start_line, e.end_line, json_extract(e.data, '$.whole') AS whole, coalesce(json_extract(e.data, '$.exact'), 0) AS exact,
              ${VERSION_SEEN_SQL} AS seen, d.current_hash, d.id AS document_id
            FROM document_touches t JOIN events e ON e.id = t.event_id JOIN documents d ON d.id = t.document_id
-           WHERE t.document_id = ? AND t.direct = 1 AND e.kind = 'read') r`,
+           WHERE t.document_id = ? AND t.direct = 1 AND e.kind = 'read' AND ${READ_SUCCEEDED_SQL}) r`,
   );
 
   const out: DocumentUsage[] = [];
@@ -87,6 +95,7 @@ export function documentUsage(db: Db, scope: Scope | null): DocumentUsage[] {
       touches: rows.reduce((sum, row) => sum + row.touches, 0),
       reads: rows.reduce((sum, row) => sum + row.reads, 0),
       sessions: sessions.get(doc.id) ?? 0,
+      firstTouched: rows.reduce<string | null>((first, row) => (first === null || row.first < first ? row.first : first), null),
       lastTouched: rows.reduce<string | null>((last, row) => (last === null || row.last > last ? row.last : last), null),
       byAgent: Object.fromEntries(rows.map((row) => [row.agent, row.touches])),
       sections: sections.map((section) => ({

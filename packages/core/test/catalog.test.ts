@@ -3,6 +3,8 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { discoverGlobalDocuments, MAX_DOCUMENT_BYTES } from "../src/catalog/discover.ts";
 import { markdownSections } from "../src/catalog/markdown.ts";
+import { fileUsage } from "../src/tripups/files.ts";
+import { documentUsage } from "../src/tripups/usage.ts";
 import { fixture, gitRepo, gitWorktree, newSweeper, tempDir, write } from "./helpers.ts";
 
 describe("markdownSections", () => {
@@ -206,5 +208,42 @@ describe("catalog observations and session captures", () => {
       all(`SELECT v.line_count, sd.hash = d.current_hash AS same_as_main FROM session_documents sd JOIN documents d ON d.id = sd.document_id
            JOIN document_versions v ON v.document_id = d.id AND v.hash = sd.hash WHERE d.rel_path = 'AGENTS.md'`),
     ).toEqual([{ line_count: 1, same_as_main: 0 }]);
+  });
+});
+
+describe("usage counts", () => {
+  it("gives Files and Skills and docs the same reads of a skill: failed reads left out, a worktree's read of the main checkout counted", async () => {
+    const home = tempDir();
+    const repo = join(home, "repo");
+    gitRepo(repo);
+    const skill = join(repo, ".agents", "skills", "demo", "SKILL.md");
+    write(skill, "# Demo\nUse it.\n");
+    const worktree = join(home, ".t3", "worktrees", "repo", "t3-1");
+    gitWorktree(repo, worktree, "t3-1");
+    /** A Claude session in `cwd` that reads `path` once per result, `true` meaning the tool failed. */
+    const session = (id: string, cwd: string, path: string, failed: boolean[]) => {
+      const base = { cwd, sessionId: id, isSidechain: false };
+      const lines: unknown[] = [];
+      let parent: string | null = null;
+      failed.forEach((isError, i) => {
+        const tool = { type: "tool_use", id: `${id}-t${i}`, name: "Read", input: { file_path: path } };
+        lines.push({ ...base, type: "assistant", uuid: `${id}-a${i}`, parentUuid: parent, timestamp: `2026-12-01T10:00:0${i * 2}.000Z`, message: { id: `${id}-m${i}`, type: "message", role: "assistant", content: [tool] } });
+        const result = isError ? { is_error: true, content: "<tool_use_error>EACCES: permission denied</tool_use_error>" } : { content: "     1\t# Demo\n     2\tUse it." };
+        lines.push({ ...base, type: "user", uuid: `${id}-r${i}`, parentUuid: `${id}-a${i}`, timestamp: `2026-12-01T10:00:0${i * 2 + 1}.000Z`, message: { role: "user", content: [{ tool_use_id: tool.id, type: "tool_result", ...result }] } });
+        parent = `${id}-r${i}`;
+      });
+      write(join(home, ".claude", "projects", `-${id}`, `${id}.jsonl`), lines.map((line) => JSON.stringify(line)).join("\n") + "\n");
+    };
+    session("5e55a0b1-2222-4222-8222-000000000001", repo, skill, [false, true]);
+    // A worktree session reading the main checkout's copy by its absolute path.
+    session("5e55a0b1-2222-4222-8222-000000000002", worktree, skill, [false]);
+
+    const { sweeper, db, all } = newSweeper(home);
+    await sweeper.sweep();
+    const projectId = all<{ id: number }>("SELECT id FROM projects")[0]!.id;
+    const doc = documentUsage(db, { kind: "project", projectId }).find((d) => d.document.relPath === ".agents/skills/demo/SKILL.md")!;
+    const file = fileUsage(db, projectId).find((f) => f.relPath === ".agents/skills/demo/SKILL.md")!;
+    expect([doc.touches, doc.reads, doc.sessions, doc.readMapping.mapped + doc.readMapping.changedSince + doc.readMapping.rangeUnknown]).toEqual([3, 2, 2, 2]);
+    expect([file.touches, file.reads, file.sessions]).toEqual([2, 2, 2]);
   });
 });

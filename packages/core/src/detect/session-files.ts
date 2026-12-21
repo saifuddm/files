@@ -37,17 +37,6 @@ export function placeOfSession(db: Db, sessionId: number): SessionPlace & { agen
   return row ? { ...placeOfRow(row), agent: row.agent } : { projectId: null, root: null, agent: null };
 }
 
-/**
- * A path relative to the session's root, else (a worktree session reading the main checkout by its
- * absolute path) to the project's root.
- */
-export function projectRelPath(index: CatalogIndex, path: string, place: SessionPlace): string | null {
-  const rel = index.relToRoot(path, place);
-  if (rel !== null || place.projectId === null) return rel;
-  const projectRoot = index.projectRoot(place.projectId);
-  return projectRoot && projectRoot !== place.root ? index.relToRoot(path, { projectId: place.projectId, root: projectRoot }) : null;
-}
-
 function refOfDocument(doc: IndexedDocument): FileRef {
   return doc.scope === "global" ? { label: `~/${doc.relPath}`, relPath: null, documentId: doc.id } : { label: doc.relPath, relPath: doc.relPath, documentId: null };
 }
@@ -94,7 +83,7 @@ export function fileOfEvent(index: CatalogIndex, place: SessionPlace, files: Pro
       return doc && (doc.scope === "global" || doc.projectId === place.projectId) ? shownRef(doc, files) : null;
     }
     if (!event.path) return null;
-    const rel = projectRelPath(index, event.path, place);
+    const rel = index.relToProject(event.path, place);
     if (rel !== null) return files.resolve(rel) ? { label: rel, relPath: rel, documentId: null } : null;
     const doc = index.documentFor(event.path, place);
     return doc?.scope === "global" ? shownRef(doc, files) : null;

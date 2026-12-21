@@ -1,7 +1,7 @@
 import { useEffect, useMemo } from "react";
 import { documentLabel, type Agent, type DocumentUsage } from "@tripup/contracts";
 import type { Nav, Navigate } from "../App.tsx";
-import { AGENT_LABEL, ago, ALL_SCOPE, apiScope, count, plural, scopeTag } from "../format.ts";
+import { AGENT_LABEL, ago, ALL_SCOPE, apiScope, count, firstToLast, plural, scopeTag } from "../format.ts";
 import { useResource } from "../live.tsx";
 import { useScopes } from "../resources.ts";
 import { scopeLabel } from "../Toolbar.tsx";
@@ -111,6 +111,12 @@ export function UsageView({ usage }: { usage: DocumentUsage }) {
           </div>
         ))}
       </div>
+      {usage.firstTouched && usage.lastTouched && (
+        <p className="m-0 -mt-2 text-[11px] text-pretty text-muted-fg">
+          Touches are reads, edits, searches, skill loads, and commands naming this file, by sessions in any project, {firstToLast(usage.firstTouched, usage.lastTouched)}
+          ; sessions are the ones with any touch. Reads leave out failed reads, as Files does.
+        </p>
+      )}
 
       <Section title="Touch share by agent">
         {agents.length === 0 ? (

@@ -9,8 +9,8 @@ import type { CatalogIndex, IndexedDocument, SessionPlace, Skill } from "./catal
  */
 
 export const DETECTOR_VERSIONS: Record<DetectorName | "touches", number> = {
-  // 4: file touches (every repository file read or edited), besides document touches.
-  touches: 4,
+  // 5: file touches include a worktree session's reads of the main checkout; a call's successful read outranks a failed one.
+  touches: 5,
   read_past_end: 2,
   missing_file: 3,
   reread_loop: 4,
@@ -89,6 +89,9 @@ export interface DetectEnv {
 export function tripupKey(detector: DetectorName, scopeProjectId: number | null, subject: string): string {
   return createHash("sha256").update(`${detector}\0${scopeProjectId ?? "global"}\0${subject}`).digest("hex").slice(0, 16);
 }
+
+/** The read's result says the file is missing or the read failed: nothing was read (READ_SUCCEEDED_SQL in SQL). */
+const readFailed = (event: DetectEvent) => event.evidence === "missing" || event.evidence === "error";
 
 /** How many times a reread_loop range must be read in one run. */
 export const REREAD_THRESHOLD = 3;
@@ -205,7 +208,7 @@ function rereadLoop(session: DetectSession, index: CatalogIndex): FindingDraft[]
       continue;
     }
     if (event.kind !== "read" || !event.path || event.data.exact !== true || event.data.rangeShared === true) continue;
-    if (event.evidence === "error" || event.evidence === "missing") continue;
+    if (readFailed(event)) continue;
     const doc = index.documentFor(event.path, session);
     if (!doc) continue;
     const key = `${doc.id}:${event.startLine}:${event.endLine}:${event.data.fromEnd ?? null}:${event.data.whole === true}`;
@@ -236,8 +239,8 @@ function touchesOf(session: DetectSession, index: CatalogIndex, env: DetectEnv):
     if (!doc) return;
     const key = `${event.callId === null ? `event:${event.id}` : `call:${event.callId}`}\0${doc.id}`;
     const existing = touches.get(key);
-    // Keep the call's most specific event: a read of the document, else another direct event, else the command.
-    const rank = direct ? (event.kind === "read" ? 2 : 1) : 0;
+    // Keep the call's most specific event: a read of the document that read it, else another direct event, else the command.
+    const rank = direct ? (event.kind === "read" && !readFailed(event) ? 2 : 1) : 0;
     if (!existing || rank > existing.rank) touches.set(key, { eventId: event.id, documentId: doc.id, direct, rank });
   };
   for (const event of session.events) {
@@ -273,7 +276,8 @@ function touchesOf(session: DetectSession, index: CatalogIndex, env: DetectEnv):
 }
 
 /**
- * Every file under the session's root the agent read or edited, one touch per (tool call, file):
+ * Every file under the session's root (or, from a worktree, under the project's main checkout) the agent
+ * read or edited, one touch per (tool call, file):
  * a command that reads a file twice is one read, and a call that reads and edits it is an edit.
  * Reads whose result says the file is missing or failed are left out (nothing was read), and so is
  * anything under `.git`. Searches are left out: their path is usually a directory.
@@ -283,8 +287,8 @@ function fileTouchesOf(session: DetectSession, index: CatalogIndex): FileTouch[]
   const touches = new Map<string, FileTouch>();
   for (const event of session.events) {
     if ((event.kind !== "read" && event.kind !== "edit") || !event.path) continue;
-    if (event.kind === "read" && (event.evidence === "missing" || event.evidence === "error")) continue;
-    const relPath = index.relToRoot(event.path, session);
+    if (event.kind === "read" && readFailed(event)) continue;
+    const relPath = index.relToProject(event.path, session);
     if (relPath === null || relPath === ".git" || relPath.startsWith(`.git${sep}`)) continue;
     const key = `${event.callId === null ? `event:${event.id}` : `call:${event.callId}`}\0${relPath}`;
     const existing = touches.get(key);

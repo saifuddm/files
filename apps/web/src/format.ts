@@ -80,6 +80,9 @@ export const plural = (n: number, one: string, many = `${one}s`) => `${count(n)}
 const shortDate = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" });
 export const day = (iso: string) => shortDate.format(new Date(iso));
 
+/** "on Dec 3" or "Dec 3 – Dec 20": when a file or document was first and last touched. */
+export const firstToLast = (first: string, last: string) => (day(first) === day(last) ? `on ${day(last)}` : `${day(first)} – ${day(last)}`);
+
 export function ago(iso: string, now = Date.now()): string {
   const seconds = Math.max(0, Math.round((now - new Date(iso).getTime()) / 1000));
   if (seconds < 60) return "just now";

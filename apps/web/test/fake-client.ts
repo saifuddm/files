@@ -167,6 +167,7 @@ export function documentUsage(overrides: Partial<DocumentUsage> = {}): DocumentU
     touches: 14,
     reads: 12,
     sessions: 9,
+    firstTouched: "2026-12-01T10:00:00.000Z",
     lastTouched: "2026-12-19T10:00:00.000Z",
     byAgent: { claude: 14 },
     sections: [

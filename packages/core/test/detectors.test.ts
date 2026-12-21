@@ -462,7 +462,7 @@ describe("misled_by_file", () => {
 });
 
 describe("file touches", () => {
-  it("records reads and edits of any file under the session root, once per call, an edit winning over a read", () => {
+  it("records reads and edits of any file under the session root or the main checkout, once per call, an edit winning over a read", () => {
     const { fileTouches } = detectSession(
       session([
         read(`${WORKTREE}/src/a.ts`, { callId: "c1" }),
@@ -471,6 +471,7 @@ describe("file touches", () => {
         read(`${WORKTREE}/src/b.ts`, { callId: "c2" }),
         read(`${WORKTREE}/src/gone.ts`, { evidence: "missing" }),
         read(`${WORKTREE}/.git/HEAD`),
+        // The worktree session reads the main checkout's copy by its absolute path: the same file.
         read(`${REPO}/src/a.ts`),
         ev("search", { path: `${WORKTREE}/src` }),
       ]),
@@ -480,6 +481,7 @@ describe("file touches", () => {
     expect(fileTouches.map((t) => [t.relPath, t.kind])).toEqual([
       ["src/a.ts", "read"],
       ["src/b.ts", "edit"],
+      ["src/a.ts", "read"],
     ]);
     expect(detectSession(session([read(`${WORKTREE}/src/a.ts`)], { projectId: null }), index, env).fileTouches).toEqual([]);
   });
