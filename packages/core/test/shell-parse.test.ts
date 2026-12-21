@@ -81,6 +81,17 @@ describe("parseShellCommand", () => {
     ]);
   });
 
+  it("never takes a sed -i script for a file", () => {
+    const paths = (command: string) => parse(command).reads.map((r) => [r.path, r.exact]);
+    // BSD sed's backup suffix: empty or a dot suffix, then the script, then the file.
+    expect(paths("sed -i '' 's/old-id/new-id/g' src/db.ts")).toEqual([["/repo/src/db.ts", false]]);
+    expect(paths("sed -i .bak -E 's#a#b#' src/db.ts")).toEqual([["/repo/src/db.ts", false]]);
+    expect(paths("sed -i '' -e 's/a/b/' -e 's/c/d/' src/db.ts")).toEqual([["/repo/src/db.ts", false]]);
+    // GNU (`-i script file`) or BSD (`-i suffix script`): either word could be the script, so neither is a file.
+    expect(paths("sed -i 's/a/b/' src/db.ts")).toEqual([]);
+    expect(parse("sed -i 's/a/b/' src/db.ts").parsed).toBe(false);
+  });
+
   it("turns variables, globs, braces, and extra stages into range-less touches", () => {
     const variable = parse('sed -n "1,20p" "$dir/SKILL.md"');
     expect(variable.parsed).toBe(false);

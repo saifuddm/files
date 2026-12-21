@@ -495,6 +495,10 @@ function parseHeadTail(args: Word[], name: "head" | "tail"): ReaderParse {
 /**
  * `sed -n` with only `Np`, `N,Mp`, `N,$p`, and `Nq` commands. Without `-n`, or with any other script,
  * the file operands are still returned (as touches) but the parse is not exact.
+ *
+ * A bare `-i` takes the next word as its backup suffix in BSD sed (macOS: `sed -i '' 's/a/b/' f`) and
+ * none in GNU sed (`sed -i 's/a/b/' f`). An empty or dot suffix is BSD's; any other word could be
+ * either, so no operand is taken as a file: a script is never shown as a file.
  */
 function parseSed(stage: Word[], allowNoOperands: boolean): ReaderParse | null {
   const args = stage.slice(1);
@@ -502,6 +506,7 @@ function parseSed(stage: Word[], allowNoOperands: boolean): ReaderParse | null {
   const operands: Word[] = [];
   let quiet = false;
   let exact = true;
+  let ambiguous = false;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
     if (!arg.literal) {
@@ -510,7 +515,12 @@ function parseSed(stage: Word[], allowNoOperands: boolean): ReaderParse | null {
       exact = false;
       continue;
     }
-    if (arg.text === "-n" || arg.text === "--quiet" || arg.text === "--silent") quiet = true;
+    if (arg.text === "-i") {
+      exact = false;
+      const next = args[i + 1];
+      if (next?.literal && (next.text === "" || next.text.startsWith("."))) i++;
+      else if (next && !(next.literal && next.text.startsWith("-"))) ambiguous = true;
+    } else if (arg.text === "-n" || arg.text === "--quiet" || arg.text === "--silent") quiet = true;
     else if (arg.text === "-e") scripts.push(args[++i]?.text ?? "?");
     else if (arg.text === "-ne") {
       quiet = true;
@@ -539,7 +549,7 @@ function parseSed(stage: Word[], allowNoOperands: boolean): ReaderParse | null {
   if (operands.length === 0 && !allowNoOperands) exact = false;
   // sed numbers the lines of all its files as one stream: the ranges are not per file.
   if (operands.length > 1) exact = false;
-  return { operands, ranges, exact };
+  return ambiguous ? { operands: [], ranges, exact: false } : { operands, ranges, exact };
 }
 
 // ---------------------------------------------------------------------------------------------

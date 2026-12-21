@@ -41,7 +41,7 @@ type Json = Record<string, unknown>;
 
 export const codexAdapter: LineAdapter<CodexState> = {
   agent: "codex",
-  parserVersion: 5,
+  parserVersion: 6,
 
   initialState(path) {
     return {
